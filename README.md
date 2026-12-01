@@ -100,7 +100,7 @@ no longer read (since 3.1).
     so a change from the Sonos app or a phone is turned back down. An admin
     can lift the limit until the end of tonight's window from the banner.
 - `BDH_SPEAKERS_ASSISTANT_MAX_VOLUME`: the loudest the voice assistant sets a
-  room outside owner mode (default 60 %; also on the Settings page).
+  room for guests (default 60 %; also on the Settings page).
 - `BDH_SPEAKERS_DEFAULT_MUSIC`: what the assistant puts on for "play some
   music" (default `Smooth Jazz`, searched like any request).
 
@@ -122,7 +122,7 @@ use them, none asks to confirm, and answers are short sentences.
 | `set_volume` | `level` 0–100 or `change` up/down (`by`, default 10), `speakers`? | Sets room volumes; no `speakers`: the one group playing. |
 | `group_speakers` | `action` (`join`/`separate`), `speakers` | Join: the others pick up what one of them is playing. Separate: take rooms out of their group. |
 
-Outside owner mode the assistant never sets a room above
+Except for an admin the assistant never sets a room above
 `assistant_max_volume`, and turns louder rooms down to it before starting
 music; turning down is always allowed. Quiet hours still apply on top. Only
 playable favorites (stations, streams) are matched: shortcuts into a music
