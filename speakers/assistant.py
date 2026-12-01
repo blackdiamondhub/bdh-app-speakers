@@ -1,8 +1,8 @@
 """Assistant tools: what's playing, put music on, pause/skip, volume and grouping.
 
-They mirror the Speakers page, which every mode (guest, dashboard, owner)
+They mirror the Speakers page, which both roles (guest and admin)
 can use, and act only on the rooms ticked under "Speakers to show". Rooms are
-named loosely (see :mod:`speakers.matching`). Outside owner mode the
+named loosely (see :mod:`speakers.matching`). Except for an admin the
 assistant never sets a room louder than ``assistant_max_volume``, and quiet
 hours still apply on top.
 """
@@ -10,7 +10,7 @@ import logging
 import time
 
 from bdh_sdk import ALL_MODES
-from bdh_sdk.plugins import OWNER
+from bdh_sdk.plugins import ADMIN, normalize_mode
 from bdh_sdk.tools import Tool, ToolError
 
 from . import homepage, music, quiet, service
@@ -271,7 +271,7 @@ def _find(what):
 
 def _limit_for_guests(rooms, mode):
     """Turn rooms above the assistant's limit down before music starts; the rooms turned down."""
-    if mode == OWNER:
+    if normalize_mode(mode) == ADMIN:
         return []
     cap = max_volume()
     turned = []
@@ -435,7 +435,7 @@ def _volume(args, mode):
             _ask_which(playing, snap, 'playing')
         by_uid = {r['uid']: r for r in snap['rooms']}
         targets = [by_uid[m] for m in playing[0]['members'] if by_uid.get(m, {}).get('shown')]
-    cap = None if mode == OWNER else max_volume()
+    cap = None if normalize_mode(mode) == ADMIN else max_volume()
     set_to, capped, held, skipped = {}, [], [], []
     for r in targets:
         if not r.get('online', True) or r.get('can_volume') is False:

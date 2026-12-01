@@ -52,7 +52,7 @@ spec = PluginSpec(
                 help="Sonos rooms held to the limit."),
         Setting("assistant_max_volume", "Assistant: loudest volume", type=INT, default=60,
                 minimum=0, maximum=100, unit="%",
-                help="The voice assistant never turns a room up past this for guests (owner "
+                help="The voice assistant never turns a room up past this for guests (admin "
                      "sessions excepted), and turns a louder room down to it before putting "
                      "music on. Quiet hours still apply on top."),
         Setting("default_music", "Assistant: default music", type=STR, default="Smooth Jazz",
