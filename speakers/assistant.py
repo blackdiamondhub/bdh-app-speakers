@@ -10,7 +10,7 @@ import logging
 import time
 
 from bdh_sdk import ALL_MODES
-from bdh_sdk.plugins import ADMIN, normalize_mode
+from bdh_sdk.plugins import ADMIN
 from bdh_sdk.tools import Tool, ToolError
 
 from . import homepage, music, quiet, service
@@ -271,7 +271,7 @@ def _find(what):
 
 def _limit_for_guests(rooms, mode):
     """Turn rooms above the assistant's limit down before music starts; the rooms turned down."""
-    if normalize_mode(mode) == ADMIN:
+    if mode == ADMIN:
         return []
     cap = max_volume()
     turned = []
@@ -435,7 +435,7 @@ def _volume(args, mode):
             _ask_which(playing, snap, 'playing')
         by_uid = {r['uid']: r for r in snap['rooms']}
         targets = [by_uid[m] for m in playing[0]['members'] if by_uid.get(m, {}).get('shown')]
-    cap = None if normalize_mode(mode) == ADMIN else max_volume()
+    cap = None if mode == ADMIN else max_volume()
     set_to, capped, held, skipped = {}, [], [], []
     for r in targets:
         if not r.get('online', True) or r.get('can_volume') is False:
