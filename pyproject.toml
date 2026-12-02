@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-app-speakers"
-version = "3.3.0b3"
+version = "3.3.0b4"
 description = "Black Diamond Hub app: speaker grouping, volume and playback control for Sonos and Home Assistant media players"
 readme = "README.md"
 license = { text = "MIT" }

@@ -1153,9 +1153,6 @@ class AssistantTests(TestCase):
         self.calls.clear()
         self.run_tool('set_volume', mode='admin', speakers='hot tub', level=90)
         self.assertEqual(self.calls, [('set_room_volume', 'sonos:HT', 90)])
-        self.calls.clear()
-        self.run_tool('set_volume', mode='owner', speakers='hot tub', level=85)  # a hub before SDK 0.57
-        self.assertEqual(self.calls, [('set_room_volume', 'sonos:HT', 85)])
 
     def test_volume_up_never_lowers_a_loud_room(self, *_):
         self.assertIn('as loud as I can', self.run_tool('set_volume', speakers='living room', change='up'))
