@@ -11,5 +11,3 @@ jobs:
     with:
       app_id: speakers
       test_module: speakers.tests
-      # Stepper rows and deadlines (bdh-sdk#117); drop once v0 has them.
-      sdk_ref: v0.65.0b5
