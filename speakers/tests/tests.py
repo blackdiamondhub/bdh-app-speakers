@@ -23,6 +23,10 @@ class FakeZone:
         self.group = None
         self.avTransport = MagicMock()
         self.zone_group_state = MagicMock()
+        # The tile's strict path reads the topology with its own SOAP call.
+        self.zoneGroupTopology = MagicMock()
+        self.zoneGroupTopology.send_command.side_effect = (
+            lambda action, args=None, **kw: {'ZoneGroupState': topology_xml()})
         self.transport = 'STOPPED'
         self.unjoin = MagicMock(side_effect=self._unjoin)
         self.join = MagicMock(side_effect=self._join)
@@ -73,6 +77,18 @@ class FakeGroup:
 
 
 HOUSEHOLD = []
+
+
+def topology_xml(zones=None):
+    """``GetZoneGroupState`` as a Sonos speaker answers it, for the fake household."""
+    from xml.sax.saxutils import quoteattr
+    groups = list({id(z.group): z.group for z in (zones or HOUSEHOLD)}.values())
+    out = []
+    for g in groups:
+        ms = ''.join(f'<ZoneGroupMember UUID={quoteattr(m.uid)} ZoneName={quoteattr(m.player_name)}/>'
+                     for m in g.members)
+        out.append(f'<ZoneGroup Coordinator={quoteattr(g.coordinator.uid)} ID="{g.coordinator.uid}:1">{ms}</ZoneGroup>')
+    return '<ZoneGroupState><ZoneGroups>' + ''.join(out) + '</ZoneGroups><VanishedDevices/></ZoneGroupState>'
 
 
 def reset():
@@ -1473,3 +1489,797 @@ class SonosPlayItemTests(TestCase):
         with self.assertRaises(SpeakerError):
             sonos.play_item('OF', music.station('s1', 'Jazz'))
         tv.play_uri.assert_not_called()
+
+
+# ---------------------------------------------------------------- volume steps (#22)
+
+import html as _html  # noqa: E402
+import http.server  # noqa: E402
+import re  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import types  # noqa: E402
+from unittest.mock import ANY  # noqa: E402
+
+from speakers import volume as vol  # noqa: E402
+
+
+def wait_idle(timeout=20):
+    """Wait until no volume worker is running (every pool slot is free)."""
+    end = time.monotonic() + timeout
+    got = 0
+    try:
+        while got < vol.POOL_SIZE:
+            if not vol._slots.acquire(timeout=max(0.01, end - time.monotonic())):
+                raise AssertionError('a volume worker is still running')
+            got += 1
+    finally:
+        for _ in range(got):
+            vol._slots.release()
+
+
+class VolumeMathTests(SimpleTestCase):
+    def test_up_snaps_to_the_next_five_and_stops_at_the_cap(self):
+        # The quiet-hours table (cap 27).
+        self.assertEqual(vol.up_target(22, 27), 25)
+        self.assertEqual(vol.up_target(25, 27), 27)
+        with self.assertRaisesMessage(vol.Refused, vol.AT_LIMIT):
+            vol.up_target(27, 27)
+        with self.assertRaisesMessage(vol.Refused, vol.AT_LIMIT):
+            vol.up_target(30, 27)
+        for level, want in ((37, 40), (40, 45), (98, 100), (0, 5)):
+            self.assertEqual(vol.up_target(level), want)
+        with self.assertRaisesMessage(vol.Refused, vol.AT_MAX):
+            vol.up_target(100)
+
+    def test_down_is_one_step_below_the_live_level(self):
+        for level, want in ((40, 35), (37, 35), (25, 20), (2, 0), (5, 0), (100, 95), (99, 95)):
+            self.assertEqual(vol.down_target(level), want)
+        with self.assertRaisesMessage(vol.Refused, vol.AT_MIN):
+            vol.down_target(0)
+
+
+class VolumeFenceTests(SimpleTestCase):
+    """speakers.volume.run: one step per room at a time, no queue, no timer."""
+
+    def setUp(self):
+        vol.reset()
+        self.gates = []
+        self.addCleanup(vol.reset)
+        self.addCleanup(wait_idle)
+        self.addCleanup(lambda: [g.set() for g in self.gates])
+
+    def held(self, calls, result=None):
+        gate = threading.Event()
+        self.gates.append(gate)
+
+        def work(deadline):
+            calls.append(deadline)
+            gate.wait(20)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return gate, work
+
+    def finished(self, rooms):
+        """Wait for the worker on ``rooms`` to have finished."""
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            with vol._lock:
+                f = next((vol._fences[r] for r in rooms if r in vol._fences), None)
+            if f is None or f.done_at is not None:
+                return
+            time.sleep(0.01)
+        raise AssertionError('worker still running')
+
+    @patch.object(vol, 'BUDGET', 0.2)
+    def test_fence_holds_until_the_worker_finished_and_a_later_read(self):
+        calls = []
+        gate, work = self.held(calls)
+        self.assertEqual(vol.run(['a', 'b'], work), vol.UNKNOWN)  # the hook gave up waiting
+        before = time.monotonic()
+        later = []
+        for rooms in (['a'], ['b', 'c']):  # any fenced room, whatever the group now
+            with self.assertRaisesMessage(SpeakerError, vol.WAITING):
+                vol.run(rooms, lambda d: later.append(d))
+        vol.note_read({'a': time.monotonic(), 'b': time.monotonic()})
+        self.assertTrue(vol.fenced(['a']), 'a read while the worker runs releases nothing')
+        gate.set()
+        self.finished(['a'])
+        vol.note_read({'a': before, 'b': before})
+        self.assertTrue(vol.fenced(['a']), 'a read from before the worker finished releases nothing')
+        vol.note_read({'a': time.monotonic()})
+        self.assertFalse(vol.fenced(['a']))
+        self.assertTrue(vol.fenced(['b']))
+        vol.note_read({'b': time.monotonic()})
+        self.assertIsNone(vol.run(['a', 'b'], lambda d: later.append(d)))
+        self.assertEqual((len(calls), len(later)), (1, 1))
+
+    def test_refused_drops_the_fence_at_once(self):
+        def refuse(deadline):
+            raise vol.Refused('no')
+        with self.assertRaisesMessage(vol.Refused, 'no'):
+            vol.run(['a'], refuse)
+        self.finished(['a'])
+        wait_idle()
+        self.assertFalse(vol.fenced(['a']))
+
+    def test_unknown_keeps_the_fence(self):
+        def unknown(deadline):
+            raise vol.Unknown('Volume changed in 1 of 2 rooms')
+        self.assertEqual(vol.run(['a'], unknown), 'Volume changed in 1 of 2 rooms')
+        self.finished(['a'])
+        self.assertTrue(vol.fenced(['a']))
+        with self.assertRaisesMessage(SpeakerError, vol.WAITING):
+            vol.run(['a'], lambda d: None)
+
+    @patch.object(vol, 'BUDGET', 0.1)
+    def test_saturated_pool_says_busy_and_queues_nothing(self):
+        calls, late = [], []
+        for i in range(vol.POOL_SIZE):
+            _gate, work = self.held(calls)
+            self.assertEqual(vol.run([f'r{i}'], work), vol.UNKNOWN)
+        with self.assertRaisesMessage(SpeakerError, vol.BUSY):
+            vol.run(['other'], lambda d: late.append(d))
+        self.assertFalse(vol.fenced(['other']))
+        for g in self.gates:
+            g.set()
+        wait_idle()
+        time.sleep(0.05)
+        self.assertEqual((len(calls), late), (vol.POOL_SIZE, []), 'the busy tap never ran later')
+
+
+class SoapStub:
+    """A Sonos speaker's SOAP endpoint on a real socket, for SoCo's own services.
+
+    ``hold[action] = (mode, seconds)``: ``silent`` (no answer, then close),
+    ``late`` (answer after the wait) or ``drip`` (headers at once, then the
+    body a few bytes at a time over the wait). ``on[action]`` runs when the
+    request arrives (e.g. to regroup the household).
+    """
+
+    def __init__(self):
+        self.volume = 40
+        self.state = 'PLAYING'
+        self.uri = 'x-rincon-queue:RINCON_DR#0'
+        self.sent = []
+        self.hold, self.on, self.fail = {}, {}, {}
+        self.release = threading.Event()
+        self.replied = threading.Event()
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length') or 0)).decode('utf-8')
+                action = (self.headers.get('SOAPACTION') or '').strip('"').rsplit('#', 1)[-1]
+                stub.answer(self, action, body)
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def reply(self, action):
+        return {
+            'GetZoneGroupState': {'ZoneGroupState': topology_xml()},
+            'GetTransportInfo': {'CurrentTransportState': self.state, 'CurrentTransportStatus': 'OK',
+                                 'CurrentSpeed': '1'},
+            'GetMediaInfo': {'NrTracks': 1, 'CurrentURI': self.uri, 'CurrentURIMetaData': ''},
+            'GetGroupVolume': {'CurrentVolume': self.volume},
+        }.get(action, {})
+
+    def answer(self, h, action, body):
+        self.sent.append(action)
+        if action in self.on:
+            self.on[action]()
+        if action == 'SetGroupVolume' and action not in self.fail:
+            self.volume = int(re.search(r'<DesiredVolume>(\d+)<', body).group(1))
+        if action in self.fail:
+            status, payload = 500, (
+                '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+                '<s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring>'
+                '<detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0">'
+                f'<errorCode>{self.fail[action]}</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>')
+        else:
+            inner = ''.join(f'<{k}>{_html.escape(str(v))}</{k}>' for k, v in self.reply(action).items())
+            status, payload = 200, (
+                '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+                's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+                f'<u:{action}Response xmlns:u="urn:schemas-upnp-org:service:X:1">{inner}'
+                f'</u:{action}Response></s:Body></s:Envelope>')
+        data = payload.encode('utf-8')
+        mode, secs = self.hold.get(action, (None, 0))
+        try:
+            if mode == 'silent':
+                self.release.wait(secs)
+                h.close_connection = True
+                return
+            if mode == 'late':
+                self.release.wait(secs)
+            h.send_response(status)
+            h.send_header('Content-Type', 'text/xml; charset="utf-8"')
+            h.send_header('Content-Length', str(len(data)))
+            h.end_headers()
+            if mode == 'drip':
+                # The last byte goes out ``secs`` after the headers.
+                n = max(2, min(len(data), int(secs / 0.2) + 1))
+                start = time.monotonic()
+                for i in range(n):
+                    if i:
+                        self.release.wait(max(0, start + secs * i / (n - 1) - time.monotonic()))
+                    h.wfile.write(data[len(data) * i // n:len(data) * (i + 1) // n])
+                    h.wfile.flush()
+            else:
+                h.wfile.write(data)
+        except OSError:
+            pass
+        finally:
+            if mode:
+                self.replied.set()
+
+
+def wire_soap(zone, stub):
+    """Give ``zone`` SoCo's real SOAP services, pointed at ``stub``."""
+    from soco import services as ss
+    dev = types.SimpleNamespace(base_url=stub.url, ip_address='127.0.0.1')
+    zone.avTransport = ss.AVTransport(dev)
+    zone.groupRenderingControl = ss.GroupRenderingControl(dev)
+    zone.zoneGroupTopology = ss.ZoneGroupTopology(dev)
+
+
+class NoCache:
+    def __getattr__(self, name):
+        raise AssertionError(f'zone_group_state.{name} used on the strict path')
+
+
+@override_settings(BDH_SPEAKERS_BACKENDS=['sonos'])
+class SonosVolumeTests(TestCase):
+    """Tile volume steps on Sonos: real SoCo SOAP calls to a stub speaker; real routing."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        reset()
+        self.addCleanup(reset)
+        self.zs = household()
+        self.dr, self.td, self.ht = self.zs[:3]
+        self.stub = SoapStub()
+        self.addCleanup(wait_idle)
+        self.addCleanup(self.stub.close)
+        for z in self.zs:
+            wire_soap(z, self.stub)
+        sonos._zones.clear()
+        sonos._zones.update({z.uid: z for z in self.zs[:3]})
+        sonos._zones_at = float('inf')
+        p = patch('speakers.backends.sonos.quiet.strict_cap_for', return_value=None)
+        self.policy = p.start()
+        self.addCleanup(p.stop)
+
+    def step(self, direction, group='DR', members=('DR', 'TD')):
+        return sonos.step_volume(group, list(members), direction, time.monotonic() + vol.BUDGET)
+
+    def tap(self, direction, group='DR', members=('DR', 'TD')):
+        """A tap as the tile sends it: through service.step_volume and the fences."""
+        return service.step_volume(f'sonos:{group}', [f'sonos:{m}' for m in members], direction)
+
+    def sets(self):
+        return [a for a in self.stub.sent if a == 'SetGroupVolume']
+
+    def test_cap_table(self):
+        self.policy.return_value = 27
+        for level, want in ((22, 25), (25, 27)):
+            self.stub.volume = level
+            self.assertIsNone(self.step(vol.UP))
+            self.assertEqual(self.stub.volume, want)
+        self.policy.assert_called_with(['Dining Room', 'Top Deck'], ANY)
+        n = len(self.stub.sent)
+        with self.assertRaisesMessage(vol.Refused, vol.AT_LIMIT):
+            self.step(vol.UP)
+        self.assertEqual(self.sets(), ['SetGroupVolume'] * 2, 'refused at the cap: nothing sent')
+        self.assertNotIn('SetGroupVolume', self.stub.sent[n:])
+
+    def test_down_never_reads_the_policy(self):
+        self.policy.side_effect = AssertionError('policy read')
+        self.stub.volume = 40
+        self.assertIsNone(self.step(vol.DOWN))
+        self.assertEqual(self.stub.volume, 35)
+        self.policy.assert_not_called()
+
+    def test_policy_unreadable_refuses_up_but_not_down(self):
+        self.policy.side_effect = quiet.PolicyUnavailable('hub down')
+        self.stub.volume = 25
+        with self.assertRaisesMessage(vol.Refused, vol.NO_POLICY):
+            self.step(vol.UP)
+        self.assertEqual(self.sets(), [])
+        self.assertIsNone(self.step(vol.DOWN))  # down never asks
+        self.assertEqual(self.stub.volume, 20)
+
+    def test_steps(self):
+        for level, direction, want in ((37, vol.UP, 40), (37, vol.DOWN, 35), (40, vol.UP, 45),
+                                       (40, vol.DOWN, 35), (98, vol.UP, 100), (2, vol.DOWN, 0)):
+            self.stub.volume = level
+            self.step(direction)
+            self.assertEqual(self.stub.volume, want, (level, direction))
+        self.stub.state = 'TRANSITIONING'
+        self.step(vol.UP)
+        self.assertEqual(self.stub.volume, 5)
+
+    def test_refused_with_zero_sends(self):
+        cases = (('state', 'PAUSED_PLAYBACK', sonos.NOT_PLAYING),
+                 ('uri', 'x-sonos-htastream:RINCON_DR:spdif', sonos.ON_TV),
+                 ('volume', 100, vol.AT_MAX))
+        for attr, value, msg in cases:
+            with self.subTest(attr=attr):
+                saved = getattr(self.stub, attr)
+                setattr(self.stub, attr, value)
+                with self.assertRaisesMessage(vol.Refused, msg):
+                    self.step(vol.UP)
+                setattr(self.stub, attr, saved)
+        self.stub.volume = 0
+        with self.assertRaisesMessage(vol.Refused, vol.AT_MIN):
+            self.step(vol.DOWN)
+        self.assertEqual(self.sets(), [])
+
+    def test_speaker_refusal_is_known_not_applied(self):
+        self.stub.fail['SetGroupVolume'] = 402
+        with self.assertRaises(vol.Refused):
+            self.step(vol.UP)
+        self.assertEqual(self.stub.volume, 40)
+
+    def test_regrouped_before_the_tap_is_refused(self):
+        self.ht.join(self.dr)
+        with self.assertRaisesMessage(vol.Refused, 'regrouped'):
+            self.step(vol.UP)
+        self.td.unjoin()
+        self.ht.unjoin()
+        with self.assertRaisesMessage(vol.Refused, 'regrouped'):
+            self.step(vol.UP)  # Dining Room leads again, but alone
+        self.assertEqual(self.sets(), [])
+
+    def test_regrouped_after_the_write_is_unknown(self):
+        self.stub.on['SetGroupVolume'] = lambda: self.ht.join(self.dr)
+        with self.assertRaisesMessage(vol.Unknown, 'regrouped'):
+            self.step(vol.UP)
+        self.assertEqual(self.sets(), ['SetGroupVolume'])
+
+    def test_readback_mismatch_is_unknown(self):
+        orig = self.stub.reply
+
+        def lagging(action):
+            out = orig(action)
+            if action == 'GetGroupVolume' and 'SetGroupVolume' in self.stub.sent:
+                out = {'CurrentVolume': 40}
+            return out
+        self.stub.reply = lagging
+        with self.assertRaisesMessage(vol.Unknown, vol.UNKNOWN):
+            self.step(vol.UP)
+
+    def test_strict_path_never_touches_socos_topology_cache(self):
+        for z in self.zs:
+            z.zone_group_state = NoCache()
+        self.assertIsNone(self.step(vol.UP))
+        self.assertEqual(self.stub.volume, 45)
+
+    def test_send_command_takes_a_timeout(self):
+        # SoCo 0.32.5 passes timeout= to requests; the strict path relies on it.
+        self.stub.hold['GetTransportInfo'] = ('silent', 10)
+        start = time.monotonic()
+        with self.assertRaises(Exception):
+            self.dr.avTransport.send_command('GetTransportInfo', [('InstanceID', 0)], timeout=0.3)
+        self.assertLess(time.monotonic() - start, 3)
+
+    def test_silent_speaker_is_bounded_by_the_budget(self):
+        self.stub.hold['GetZoneGroupState'] = ('silent', 10)
+        start = time.monotonic()
+        with self.assertRaisesMessage(vol.Refused, sonos.UNREACHABLE):
+            self.step(vol.UP)
+        self.assertLess(time.monotonic() - start, vol.BUDGET + 1)
+        self.assertEqual(self.sets(), [])
+
+    @patch.object(vol, 'BUDGET', 0.5)
+    def test_dripping_write_fences_the_rooms_past_10s(self):
+        self.stub.hold['SetGroupVolume'] = ('drip', 10.6)
+        start = time.monotonic()
+        self.assertEqual(self.tap(vol.UP), vol.UNKNOWN)  # past the hook deadline
+        n = len(self.stub.sent)
+        for at in (1.0, 5.0, 10.2):  # still dripping, well past 10 s
+            time.sleep(max(0, start + at - time.monotonic()))
+            with self.assertRaisesMessage(SpeakerError, vol.WAITING):
+                self.tap(vol.UP)
+            service.snapshot(force=True)  # a read while the worker runs releases nothing
+        self.assertEqual(len(self.stub.sent), n, 'a later tap sent nothing')
+        self.assertTrue(self.stub.replied.wait(5))
+        wait_idle()
+        self.assertTrue(vol.fenced(['sonos:DR']), 'finished, but not read since')
+        service.snapshot(force=True)  # forced past the backend's 1.5 s cache
+        self.assertFalse(vol.fenced(['sonos:DR', 'sonos:TD']))
+        self.stub.hold.clear()
+        self.stub.sent.clear()
+        self.assertIsNone(self.tap(vol.UP))
+        self.assertEqual(self.sets(), ['SetGroupVolume'], 'exactly one write')
+
+    @patch.object(vol, 'BUDGET', 0.4)
+    def test_late_answer_then_a_fresh_read(self):
+        self.stub.hold['SetGroupVolume'] = ('late', 1.0)
+        self.assertEqual(self.tap(vol.UP), vol.UNKNOWN)
+        self.assertTrue(self.stub.replied.wait(5))
+        wait_idle()
+        service.snapshot(force=True)
+        self.stub.hold.clear()
+        self.stub.sent.clear()
+        self.assertIsNone(self.tap(vol.UP))
+        self.assertEqual(self.sets(), ['SetGroupVolume'])
+
+    @patch.object(vol, 'BUDGET', 0.4)
+    def test_regroup_while_fenced_is_refused(self):
+        self.stub.hold['SetGroupVolume'] = ('silent', 3)
+        self.assertEqual(self.tap(vol.UP), vol.UNKNOWN)
+        n = len(self.stub.sent)
+        self.td.unjoin()
+        self.td.join(self.ht)  # Top Deck, still fenced, now plays with Hot Tub
+        with self.assertRaisesMessage(SpeakerError, vol.WAITING):
+            self.tap(vol.UP, 'HT', ('HT', 'TD'))
+        self.assertEqual(len(self.stub.sent), n)
+
+
+class TopologyTests(SimpleTestCase):
+    def test_arc_with_sub_and_surrounds_is_one_room(self):
+        xml = ('<ZoneGroupState><ZoneGroups><ZoneGroup Coordinator="RINCON_ARC01400" ID="RINCON_ARC01400:7">'
+               '<ZoneGroupMember UUID="RINCON_ARC01400" ZoneName="Living Room" HTSatChanMapSet="x">'
+               '<Satellite UUID="RINCON_SUB01400" ZoneName="Living Room" Invisible="1"/>'
+               '<Satellite UUID="RINCON_SL01400" ZoneName="Living Room" Invisible="1"/>'
+               '<Satellite UUID="RINCON_SR01400" ZoneName="Living Room" Invisible="1"/>'
+               '</ZoneGroupMember></ZoneGroup></ZoneGroups></ZoneGroupState>')
+        self.assertEqual(sonos.parse_topology(xml), {'RINCON_ARC01400': [('RINCON_ARC01400', 'Living Room')]})
+
+    def test_unpicked_guest_stays_a_member(self):
+        xml = ('<ZoneGroupState><ZoneGroups><ZoneGroup Coordinator="RINCON_DR" ID="RINCON_DR:1">'
+               '<ZoneGroupMember UUID="RINCON_DR" ZoneName="Dining Room"/>'
+               '<ZoneGroupMember UUID="RINCON_KIDS" ZoneName="Kids Room"/></ZoneGroup>'
+               '<ZoneGroup Coordinator="RINCON_HT" ID="RINCON_HT:2">'
+               '<ZoneGroupMember UUID="RINCON_HT" ZoneName="Hot Tub"/></ZoneGroup></ZoneGroups>'
+               '<VanishedDevices/></ZoneGroupState>')
+        self.assertEqual(sonos.parse_topology(xml), {
+            'RINCON_DR': [('RINCON_DR', 'Dining Room'), ('RINCON_KIDS', 'Kids Room')],
+            'RINCON_HT': [('RINCON_HT', 'Hot Tub')]})
+
+    def test_bonded_pair_is_one_room(self):
+        xml = ('<ZoneGroupState><ZoneGroups><ZoneGroup Coordinator="RINCON_L" ID="RINCON_L:3">'
+               '<ZoneGroupMember UUID="RINCON_L" ZoneName="Patio" ChannelMapSet="RINCON_L:LF,LF;RINCON_R:RF,RF"/>'
+               '<ZoneGroupMember UUID="RINCON_R" ZoneName="Patio" Invisible="1" '
+               'ChannelMapSet="RINCON_L:LF,LF;RINCON_R:RF,RF"/></ZoneGroup></ZoneGroups></ZoneGroupState>')
+        self.assertEqual(sonos.parse_topology(xml), {'RINCON_L': [('RINCON_L', 'Patio')]})
+
+
+class FakeBroker:
+    """The hub broker's ``ha.*`` RPC on a real socket, with v0.64.0's result shapes.
+
+    ``service[entity]``: ``ok`` ([true, null], applied), ``ok_unapplied``
+    ([true, null], not applied), ``refuse`` ([false, "HA returned 400: ..."]),
+    ``timeout`` ([false, "Request failed: ... timed out"]) or ``hang``
+    (no answer until released). ``readback[entity]`` overrides the level
+    ``get_entity_state`` reports.
+    """
+
+    def __init__(self, states):
+        self.states = states
+        self.calls = []
+        self.service, self.readback = {}, {}
+        self.release = threading.Event()
+        broker = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+                result = broker.answer(self.path.rsplit('/', 1)[-1], payload)
+                data = json.dumps({'ok': True, 'result': result}).encode()
+                try:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        from bdh_sdk import rpc
+        self.ha = rpc.HABackend(rpc.Client(f'http://127.0.0.1:{self.server.server_address[1]}', 'test'))
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def entity(self, eid):
+        return next(s for s in self.states if s['entity_id'] == eid)
+
+    def answer(self, op, p):
+        self.calls.append((op, p.get('entity_id')))
+        if op == 'ha.instances':
+            return [{'id': 'lodge', 'name': 'Lodge', 'default': True}]
+        if op == 'ha.get_all_states':
+            return self.states
+        if op == 'ha.get_entity_state':
+            st = json.loads(json.dumps(self.entity(p['entity_id'])))
+            if p['entity_id'] in self.readback:
+                st['attributes']['volume_level'] = self.readback[p['entity_id']]
+            return st
+        if op == 'ha.call_service':
+            eid = p['entity_id']
+            how = self.service.get(eid, 'ok')
+            if how == 'hang':
+                self.release.wait(10)
+                return [True, None]
+            if how == 'refuse':
+                return [False, 'HA returned 400: {"message":"Entity not found"}']
+            if how == 'timeout':
+                return [False, 'Request failed: Read timed out. (read timeout=10)']
+            if how == 'ok':
+                self.entity(eid)['attributes']['volume_level'] = p['extra_data']['volume_level']
+            return [True, None]
+        raise AssertionError(op)
+
+
+KITCHEN, DEN, DECK = 'media_player.kitchen', 'media_player.den', 'media_player.deck'
+
+
+@override_settings(BDH_SPEAKERS_BACKENDS=['ha'])
+class HAVolumeTests(TestCase):
+    def setUp(self):
+        reset()
+        self.addCleanup(reset)
+        self.addCleanup(wait_idle)
+
+    def group(self, *levels):
+        eids = [KITCHEN, DEN, DECK][:len(levels)]
+        states = [player(e, e.split('.')[1].title(), 'playing', volume_level=lv, group_members=eids)
+                  for e, lv in zip(eids, levels)]
+        self.broker = FakeBroker(states)
+        self.addCleanup(self.broker.close)
+        b = self.broker.ha
+        p = patch.multiple('speakers.backends.ha.ha', instances=b.instances, get_all_states=b.get_all_states,
+                           call_service=b.call_service, get_entity_state=b.get_entity_state)
+        p.start()
+        self.addCleanup(p.stop)
+        self.members = [f'ha:lodge:{e}' for e in eids]
+        return eids
+
+    def tap(self, direction=vol.UP):
+        return service.step_volume(self.members[0], self.members, direction)
+
+    def writes(self):
+        return [e for op, e in self.broker.calls if op == 'ha.call_service']
+
+    def test_every_member_confirmed(self):
+        self.group(0.35, 0.35)
+        self.assertIsNone(self.tap())
+        self.assertEqual(self.writes(), [KITCHEN, DEN])
+        self.assertEqual([self.broker.entity(e)['attributes']['volume_level'] for e in (KITCHEN, DEN)], [0.4, 0.4])
+
+    def test_average_at_the_target_confirms_nothing(self):
+        self.group(0.35, 0.35)
+        self.broker.service = {KITCHEN: 'ok_unapplied', DEN: 'ok_unapplied'}
+        self.broker.readback = {KITCHEN: 0.30, DEN: 0.50}  # averages 40, the target
+        self.assertEqual(self.tap(), 'Volume changed in 0 of 2 rooms')
+        self.assertTrue(vol.fenced(self.members))
+
+    def test_one_refused_member(self):
+        self.group(0.35, 0.35, 0.35)
+        self.broker.service = {DECK: 'refuse'}
+        self.assertEqual(self.tap(), 'Volume changed in 2 of 3 rooms')
+
+    def test_downstream_timeout_is_unknown_and_fenced(self):
+        self.group(0.35, 0.35)
+        self.broker.service = {DEN: 'timeout'}
+        self.assertEqual(self.tap(), 'Volume changed in 1 of 2 rooms \u2013 check Speakers')
+        wait_idle()
+        self.assertTrue(vol.fenced(self.members))
+        with self.assertRaisesMessage(SpeakerError, vol.WAITING):
+            self.tap()
+        service.snapshot(force=True)
+        self.assertFalse(vol.fenced(self.members))
+
+    @patch.object(vol, 'BUDGET', 0.6)
+    def test_rpc_timeout_is_unknown(self):
+        self.group(0.35, 0.35)
+        self.broker.service = {DEN: 'hang'}
+        start = time.monotonic()
+        msg = self.tap()
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertTrue(msg.endswith('check Speakers'), msg)
+        n = len(self.broker.calls)
+        with self.assertRaisesMessage(SpeakerError, vol.WAITING):
+            self.tap()
+        self.assertEqual(len(self.broker.calls), n)
+
+    def test_lagging_readback_is_not_confirmed(self):
+        self.group(0.35, 0.35)
+        self.broker.readback = {DEN: 0.35}
+        self.assertEqual(self.tap(), 'Volume changed in 1 of 2 rooms')
+
+    def test_all_refused_sends_nothing_more_and_drops_the_fence(self):
+        self.group(0.35, 0.35)
+        self.broker.service = {KITCHEN: 'refuse', DEN: 'refuse'}
+        with self.assertRaises(vol.Refused):
+            self.tap()
+        wait_idle()
+        self.assertFalse(vol.fenced(self.members))
+
+    def test_ineligible_member_refuses_with_zero_writes(self):
+        eids = self.group(0.35, 0.35)
+        self.broker.entity(eids[1])['attributes']['supported_features'] = BASIC & ~4
+        with self.assertRaises(vol.Refused):
+            self.tap()
+        self.broker.entity(eids[1])['attributes']['supported_features'] = GROUPABLE
+        self.broker.entity(eids[1])['state'] = 'unavailable'
+        with self.assertRaises(SpeakerError):
+            self.tap()
+        self.assertEqual(self.writes(), [])
+
+    def test_changed_members_refused(self):
+        self.group(0.35, 0.35, 0.35)
+        self.members = self.members[:2]  # the tile showed two; Deck has joined since
+        with self.assertRaisesMessage(vol.Refused, 'regrouped'):
+            self.tap()
+        self.assertEqual(self.writes(), [])
+
+
+def vsnap(level=40, fresh=True, state='PLAYING'):
+    data = snap(state, 'PLAYING')
+    data['groups'][0].update(volume=level, volume_fresh=fresh, backend='sonos')
+    data['groups'][1].update(volume=10, volume_fresh=fresh, backend='ha')
+    for r in data['rooms']:
+        r.update(name=r['label'], online=True)
+    return data
+
+
+class TileStepperTests(TestCase):
+    """The − / + stepper on a playing row, as the hub receives it."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        vol.reset()
+        self.addCleanup(vol.reset)
+        p = patch('speakers.homepage.quiet.cap_for', return_value=None)
+        self.cap = p.start()
+        self.addCleanup(p.stop)
+
+    def wire(self, data):
+        from bdh_sdk import hooks
+        from speakers.plugin import spec
+        with patch('speakers.homepage.service.snapshot', return_value=data):
+            return hooks.run(spec, 'status')
+
+    def row(self, data):
+        return next(r for r in self.wire(data)['rows'] if r['id'] == rid(DR))
+
+    def test_playing_row_has_pause_next_and_the_stepper(self):
+        row = self.row(vsnap(40))
+        self.assertEqual([a['id'] for a in row['actions']], ['pause', 'next'])
+        st = row['stepper']
+        self.assertEqual((st['down']['id'], st['up']['id'], st['text']), ('vol_down', 'vol_up', '40%'))
+        self.assertNotIn('disabled', st['down'])
+        self.assertNotIn('disabled', st['up'])
+
+    def test_no_stepper_unless_playing_fresh_and_controllable(self):
+        from speakers import homepage
+        self.assertNotIn('stepper', self.row(vsnap(40, fresh=False)))
+        self.assertIs(self.wire(vsnap(40, fresh=False)).get('fresh'), False)
+        offline = vsnap(40)
+        offline['rooms'][1]['online'] = False
+        self.assertNotIn('stepper', self.row(offline))
+        fixed = vsnap(40)
+        fixed['rooms'][0]['can_volume'] = False
+        self.assertNotIn('stepper', self.row(fixed))
+        self.wire(vsnap(40))
+        with patch('speakers.homepage.service.snapshot', return_value=vsnap(40)):
+            homepage.status()
+        row = self.row(vsnap(40, state='PAUSED_PLAYBACK'))  # recently paused: play + next, no stepper
+        self.assertEqual([a['id'] for a in row['actions']], ['play', 'next'])
+        self.assertNotIn('stepper', row)
+
+    def test_limits_disable_the_buttons(self):
+        self.cap.return_value = 27
+        st = self.row(vsnap(27))['stepper']
+        self.assertEqual((st['text'], st['up'].get('disabled'), st['down'].get('disabled')), ('Max 27%', True, None))
+        st = self.row(vsnap(25))['stepper']
+        self.assertEqual((st['text'], st['up'].get('disabled')), ('25%', None))
+        self.cap.return_value = None
+        self.assertTrue(self.row(vsnap(100))['stepper']['up']['disabled'])
+        self.assertTrue(self.row(vsnap(0))['stepper']['down']['disabled'])
+
+    def test_ha_groups_ignore_the_sonos_quiet_limit(self):
+        self.cap.return_value = 5
+        row = next(r for r in self.wire(vsnap(40))['rows'] if r['id'] == rid(HT))
+        self.assertEqual(row['stepper']['text'], '10%')
+        self.assertNotIn('disabled', row['stepper']['up'])
+
+    def test_waiting_rooms_disable_both(self):
+        with patch('speakers.homepage.vol.fenced', side_effect=lambda rooms: DR in rooms):
+            st = self.row(vsnap(40))['stepper']
+        self.assertEqual((st['down'].get('disabled'), st['up'].get('disabled')), (True, True))
+
+    def press(self, data, row, action):
+        from bdh_sdk import hooks
+        from speakers.plugin import spec
+        with patch('speakers.homepage.service.snapshot', return_value=data):
+            return hooks.run(spec, 'run_action', row_id=row, action_id=action)
+
+    @patch('speakers.homepage.service.step_volume', return_value=None)
+    def test_steps_reach_the_exact_group(self, step):
+        self.assertIsNone(self.press(vsnap(40), rid(DR), 'vol_down'))
+        step.assert_called_once_with(DR, [DR, TD], vol.DOWN)
+        step.reset_mock()
+        step.return_value = 'Volume changed in 1 of 2 rooms'  # the hub shows it
+        self.assertIn('1 of 2', str(self.press(vsnap(40), rid(DR), 'vol_up')))
+        step.assert_called_once_with(DR, [DR, TD], vol.UP)
+
+    @patch('speakers.homepage.service.step_volume')
+    def test_unknown_or_stale_steps_are_refused(self, step):
+        for row, action in ((rid(DR), 'vol_sideways'), (rid(DR), 'VOL_UP'), (rid(DR), 'volume'),
+                            ('', 'vol_up'), ('', 'vol_down'), ('DR', 'vol_up'), (rid(DR, [DR]), 'vol_up')):
+            with self.subTest(row=row, action=action), self.assertRaises(SpeakerError):
+                self.press(vsnap(40), row, action)
+        step.assert_not_called()
+
+    def test_steppers_are_not_assistant_tools(self):
+        from speakers import assistant
+        ids = {t.id for mode in ('guest', 'admin', None) for t in assistant.tools(mode)}
+        self.assertFalse({i for i in ids if i.startswith('vol_')}, ids)
+
+
+class StrictQuietCapTests(TestCase):
+    def setUp(self):
+        quiet.app_state(quiet.APP_ID).delete(quiet.OVERRIDE_KEY)
+        quiet.invalidate()
+        env = patch.dict(os.environ, QUIET_ENV)
+        env.start()
+        self.addCleanup(env.stop)
+        self.real = real = quiet.compute
+        p = patch('speakers.quiet.compute', side_effect=lambda now=None, deadline=None: real(at(23), deadline))
+        self.compute = p.start()
+        self.addCleanup(p.stop)
+
+    def test_cap_read_now(self):
+        deadline = time.monotonic() + 2
+        self.assertEqual(quiet.strict_cap_for(['Top Deck', 'Hot Tub'], deadline), 25)
+        self.assertIsNone(quiet.strict_cap_for(['Top Deck', 'Dining Room'], deadline))
+        self.compute.assert_called_with(deadline=deadline)
+
+    def test_lifted_means_no_cap(self):
+        quiet.lift(True, now=at(23))
+        self.assertIsNone(quiet.strict_cap_for(['Top Deck'], time.monotonic() + 2))
+
+    def test_unreadable_or_late_policy_is_unavailable(self):
+        self.compute.side_effect = OSError('hub down')
+        with self.assertRaises(quiet.PolicyUnavailable):
+            quiet.strict_cap_for(['Top Deck'], time.monotonic() + 2)
+        self.compute.side_effect = None
+        with self.assertRaises(quiet.PolicyUnavailable):
+            quiet.strict_cap_for(['Top Deck'], time.monotonic() - 1)
+
+    def test_lift_state_read_gets_the_deadline(self):
+        state = MagicMock()
+        state.get.return_value = None
+        with patch('speakers.quiet.app_state', return_value=state):
+            self.real(at(23), deadline=123.0)
+        state.get.assert_called_once_with(quiet.OVERRIDE_KEY, deadline=123.0)

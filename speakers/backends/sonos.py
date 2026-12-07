@@ -8,13 +8,16 @@ raw Sonos uids (RINCON_...); :mod:`speakers.service` prefixes them with
 import logging
 import threading
 import time
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 
 import soco
+from soco.exceptions import SoCoUPnPException
 from bdh_sdk.plugins import as_list
 from bdh_sdk.storage import app_state
 
 from .. import quiet
+from .. import volume as vol
 from ..conf import APP_ID, DEFAULT_PRESETS, FLOOR_ORDER, _meta, presets, room_layout, setting  # noqa: F401
 from .base import REGROUPED, Backend, SpeakerError, split_id
 
@@ -196,7 +199,7 @@ def _room_state(zone):
 
 def _group_state(coord):
     out = {'state': 'STOPPED', 'title': '', 'artist': '', 'album': '', 'art': '',
-           'source': None, 'volume': None, 'tv': False}
+           'source': None, 'volume': None, 'tv': False, 'volume_fresh': False}
     try:
         out['state'] = coord.get_current_transport_info().get('current_transport_state', 'STOPPED')
         t = coord.get_current_track_info()
@@ -214,13 +217,15 @@ def _group_state(coord):
     except Exception:  # noqa: BLE001
         log.debug('group state failed for %s', coord.player_name, exc_info=True)
     try:
-        out['volume'] = coord.group.volume
-    except Exception:  # noqa: BLE001
+        out['volume'] = int(coord.group.volume)
+        out['volume_fresh'] = True
+    except Exception:  # noqa: BLE001 - the average of the rooms stands in below
         pass
     return out
 
 
 def _build_snapshot():
+    started = time.monotonic()
     zs = zones()
     if not zs:
         return {'rooms': [], 'groups': [], 'presets': presets(), 'ts': time.time()}
@@ -279,7 +284,8 @@ def _build_snapshot():
         vols = [r['volume'] for r in rooms if r['uid'] in members]
         if gs.get('volume') is None:
             gs['volume'] = round(sum(vols) / len(vols)) if vols else 0
-        out_groups.append({'id': cuid, 'members': members, **gs})
+        gs.setdefault('volume_fresh', False)
+        out_groups.append({'id': cuid, 'members': members, 'read_at': started, **gs})
     out_groups.sort(key=lambda g: room_rank[g['members'][0]])
     return {'rooms': rooms, 'groups': out_groups, 'presets': presets(),
             'night': quiet.status(), 'ts': time.time()}
@@ -496,38 +502,131 @@ def pause_all():
             log.info('pause failed for %s', c.player_name, exc_info=True)
 
 
-def _live_group(group_id, members):
-    """The live group led by ``group_id``, only if its rooms are exactly ``members``.
+# ---------------------------------------------------------------- strict path
+#
+# Tile buttons act on the group the tile showed, checked against the speakers
+# now. Every call here is our own SOAP request with a timeout from the tap's
+# deadline (SoCo 0.32.5 ``send_command(timeout=)``); nothing is read from
+# SoCo's ``zone_group_state`` cache or its events.
 
-    Read from the speakers now, not the snapshot: a tile row drawn before a
-    regroup must not reach whichever group its old leader has since joined.
+PLAYING_STATES = ('PLAYING', 'TRANSITIONING')
+UNREACHABLE = 'Couldn\u2019t reach the speakers'
+NOT_PLAYING = 'That group isn\u2019t playing any more'
+ON_TV = 'This speaker is playing the TV'
+_INSTANCE = [('InstanceID', 0)]
+
+
+def _soap(service, action, args, deadline, sent=False):
+    vol.check_deadline(deadline, sent)
+    return service.send_command(action, args, timeout=max(0.05, deadline - time.monotonic()))
+
+
+def parse_topology(xml_text):
+    """``{coordinator uid: [(uid, room name), ...]}`` from ``GetZoneGroupState``.
+
+    Rooms only, as SoCo's ``is_visible``: members marked ``Invisible="1"`` (a
+    bonded speaker's other half) are left out, and a home theatre's
+    satellites and sub are nested ``Satellite`` elements, not members.
     """
+    root = ET.fromstring(xml_text)
+    out = {}
+    for g in root.iter('ZoneGroup'):
+        coord = g.get('Coordinator')
+        if coord:
+            out[coord] = [(m.get('UUID'), m.get('ZoneName') or '')
+                          for m in g.findall('ZoneGroupMember') if m.get('Invisible') != '1']
+    return out
+
+
+def _topology(deadline, sent=False):
     zs = zones()
     if not zs:
-        raise SonosError(REGROUPED)
+        raise (vol.Unknown if sent else vol.Refused)(UNREACHABLE)
     any_zone = next(iter(zs.values()))
     try:
-        any_zone.zone_group_state.clear_cache()
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        groups = list(any_zone.all_groups)
+        res = _soap(any_zone.zoneGroupTopology, 'GetZoneGroupState', [], deadline, sent)
+        return zs, parse_topology(res['ZoneGroupState'])
+    except SpeakerError:
+        raise
     except Exception:  # noqa: BLE001
         log.info('live Sonos topology unavailable', exc_info=True)
-        raise SonosError('Couldn\u2019t reach the speakers') from None
-    for g in groups:
-        if g.coordinator.uid != group_id:
-            continue
-        live = {m.uid for m in _members(g)}
-        if live == set(members) and live & set(zs):
-            return g
-        break
-    raise SonosError(REGROUPED)
+        raise (vol.Unknown if sent else vol.Refused)(UNREACHABLE) from None
+
+
+def _live_group(group_id, members, deadline, sent=False):
+    """``(coordinator SoCo, room names)`` for the live group led by ``group_id``.
+
+    Only if its rooms are exactly ``members``; otherwise REGROUPED (before a
+    write: refused, nothing sent; after one: the outcome is unknown).
+    """
+    zs, groups = _topology(deadline, sent)
+    live = groups.get(group_id)
+    uids = {u for u, _ in live or ()}
+    if live is None or uids != set(members) or not uids & set(zs):
+        raise (vol.Unknown if sent else vol.Refused)(REGROUPED)
+    coord = zs.get(group_id) or _found.get(group_id)
+    if coord is None:
+        raise (vol.Unknown if sent else vol.Refused)(UNREACHABLE)
+    return coord, [name for _, name in live]
 
 
 def transport_exact(group_id, members, op):
     """:func:`transport` on the group led by ``group_id`` with exactly ``members``; no redirect."""
-    _run(_live_group(group_id, members).coordinator, op)
+    coord, _names = _live_group(group_id, members, time.monotonic() + vol.BUDGET)
+    _run(coord, op)
+
+
+def step_volume(group_id, members, direction, deadline):
+    """One tile volume step on the live group; see :mod:`speakers.volume`.
+
+    Group volume (as the Speakers page's group slider): Sonos keeps the
+    rooms' balance. Nothing is sent unless the group is still exactly
+    ``members``, playing and not on a TV or line-in input.
+    """
+    coord, names = _live_group(group_id, members, deadline)
+    av, grc = coord.avTransport, coord.groupRenderingControl
+    try:
+        state = _soap(av, 'GetTransportInfo', _INSTANCE, deadline).get('CurrentTransportState')
+        uri = _soap(av, 'GetMediaInfo', _INSTANCE, deadline).get('CurrentURI') or ''
+        if state not in PLAYING_STATES:
+            raise vol.Refused(NOT_PLAYING)
+        if _is_input(uri):
+            raise vol.Refused(ON_TV)
+        _soap(grc, 'SnapshotGroupVolume', _INSTANCE, deadline)
+        level = int(_soap(grc, 'GetGroupVolume', _INSTANCE, deadline)['CurrentVolume'])
+        if direction == vol.UP:
+            try:
+                cap = quiet.strict_cap_for(names, deadline)
+            except quiet.PolicyUnavailable:
+                raise vol.Refused(vol.NO_POLICY) from None
+            target = vol.up_target(level, cap)
+        else:
+            target = vol.down_target(level)
+        vol.check_deadline(deadline)
+    except SpeakerError:
+        raise
+    except Exception:  # noqa: BLE001 - nothing was sent yet
+        log.info('volume step: Sonos read failed', exc_info=True)
+        raise vol.Refused(UNREACHABLE) from None
+    try:
+        grc.send_command('SetGroupVolume', _INSTANCE + [('DesiredVolume', target)],
+                         timeout=max(0.05, deadline - time.monotonic()))
+    except SoCoUPnPException:
+        log.info('SetGroupVolume refused', exc_info=True)
+        raise vol.Refused('The speakers didn\u2019t accept that') from None
+    except Exception:  # noqa: BLE001
+        log.info('SetGroupVolume: no answer', exc_info=True)
+        raise vol.Unknown(vol.UNKNOWN) from None
+    try:
+        _live_group(group_id, members, deadline, sent=True)
+        got = int(_soap(grc, 'GetGroupVolume', _INSTANCE, deadline, sent=True)['CurrentVolume'])
+    except SpeakerError:
+        raise
+    except Exception:  # noqa: BLE001
+        raise vol.Unknown(vol.UNKNOWN) from None
+    if got != target:
+        raise vol.Unknown(vol.UNKNOWN)
+    return None
 
 
 def transport(group_id, op):
@@ -605,6 +704,9 @@ class SonosBackend(Backend):
 
     def transport_exact(self, group, members, op):
         transport_exact(group, members, op)
+
+    def step_volume(self, group, members, direction, deadline):
+        return step_volume(group, members, direction, deadline)
 
     def play_item(self, group, item):
         play_item(group, item)

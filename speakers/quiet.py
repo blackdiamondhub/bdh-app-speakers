@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 
+from bdh_sdk import settings as sdk_settings
 from bdh_sdk.location import tzinfo
 from bdh_sdk.plugins import as_list
 from bdh_sdk.settings import as_bool
@@ -28,6 +29,10 @@ _cached_at = 0.0
 
 class QuietError(Exception):
     pass
+
+
+class PolicyUnavailable(Exception):
+    """The quiet-hours settings couldn't be read now (see :func:`strict_cap_for`)."""
 
 
 def _hm(value, default):
@@ -68,8 +73,12 @@ def _config():
     }
 
 
-def compute(now=None):
-    """The quiet-hours status, or None when it is off or covers no rooms."""
+def compute(now=None, deadline=None):
+    """The quiet-hours status, or None when it is off or covers no rooms.
+
+    ``deadline`` (``time.monotonic()``) bounds the lift-state read; callers
+    that need the saved settings read now wrap this in ``settings.strict``.
+    """
     cfg = _config()
     if not cfg['enabled'] or not cfg['rooms']:
         return None
@@ -77,7 +86,7 @@ def compute(now=None):
     inside, end_at = window(now, cfg['start'], cfg['end'])
     lifted = False
     if inside:
-        until = app_state(APP_ID).get(OVERRIDE_KEY)
+        until = app_state(APP_ID).get(OVERRIDE_KEY, deadline=deadline)
         lifted = bool(until) and float(until) > now.timestamp()
     return {
         'active': inside and not lifted,
@@ -140,6 +149,27 @@ def room_choices():
 def cap_for(names):
     """The limit if quiet hours are on and every one of these rooms is limited, else None."""
     q = status()
+    if not q or not q['active'] or not names:
+        return None
+    rooms = set(q['rooms'])
+    return q['limit'] if all(n in rooms for n in names) else None
+
+
+def strict_cap_for(names, deadline):
+    """:func:`cap_for` read from the hub now, for a volume step about to be written.
+
+    Nothing cached: the settings, the hub's time zone and the admin's lift
+    are all asked for again, bounded by ``deadline``. Raises
+    :class:`PolicyUnavailable` when any of them can't be read (the caller
+    then refuses to turn up), never falls back to an old value.
+    """
+    if time.monotonic() >= deadline:
+        raise PolicyUnavailable('deadline passed')
+    try:
+        with sdk_settings.strict(deadline):
+            q = compute(deadline=deadline)
+    except Exception as exc:  # noqa: BLE001 - unreadable or invalid policy
+        raise PolicyUnavailable(str(exc)) from exc
     if not q or not q['active'] or not names:
         return None
     rooms = set(q['rooms'])

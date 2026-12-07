@@ -12,6 +12,7 @@ import time
 from bdh_sdk.plugins import as_list
 
 from . import backends
+from . import volume as vol
 from .backends import SpeakerError, split_id
 from .backends.base import REGROUPED
 from .conf import presets, room_rank, setting
@@ -72,12 +73,12 @@ def _sonos_names():
         return set()
 
 
-def _build():
+def _build(force=False):
     rooms, groups, extra, ok, errors = [], [], {}, 0, []
     dupes = None
     for b in active():
         try:
-            snap = b.snapshot()
+            snap = b.snapshot(force=force)  # forced: a read that may lift fences
             extra.update(b.extra())
         except Exception as exc:  # noqa: BLE001
             log.warning('%s snapshot failed', b.label, exc_info=True)
@@ -102,6 +103,9 @@ def _build():
         groups += b_groups
     if not ok and errors:
         raise errors[0]
+    # Each room's latest read from its speakers, for the volume fences.
+    read_at = {m: g['read_at'] for g in groups if g.get('volume_fresh') and g.get('read_at')
+               for m in g['members']}
     rank = room_rank(rooms)
     by_uid = {r['uid']: r for r in rooms}
     for g in groups:
@@ -109,7 +113,8 @@ def _build():
         g['can_group'] = g['can_group'] and any(by_uid[m].get('can_group', True) for m in g['members'])
     groups.sort(key=lambda g: rank[g['members'][0]])
     return {'rooms': rooms, 'groups': groups, 'presets': presets(),
-            'night': extra.get('night'), 'ts': time.time()}
+            'night': extra.get('night'), 'ts': time.time(),
+            'fresh': not errors, 'read_at': read_at}
 
 
 def _drop_members(groups, rooms, hidden):
@@ -138,7 +143,8 @@ def snapshot(force=False):
         fresh = _snapshot and time.monotonic() - _snapshot_at < SNAPSHOT_TTL
         if fresh and not force:
             return _snapshot
-    snap = _build()
+    snap = _build(force)
+    vol.note_read(snap.pop('read_at', None) or {})
     with _lock:
         _snapshot, _snapshot_at = snap, time.monotonic()
     return snap
@@ -161,6 +167,7 @@ def reset():
     with _lock:
         _backends.clear()
         _snapshot, _snapshot_at = None, 0.0
+    vol.reset()
 
 
 # ---------------------------------------------------------------- settings
@@ -216,6 +223,21 @@ def transport_exact(group, members, op):
     if live is None or set(live['members']) != set(members):
         raise SpeakerError(REGROUPED)
     b.transport(local, op)
+
+
+def step_volume(group, members, direction):
+    """A tile volume step on ``group`` with exactly ``members``; see :mod:`speakers.volume`.
+
+    Returns None when the new level was read back, else a message for the tile.
+    """
+    b, local = _resolve(group)
+    if not members or any(split_id(m)[0] != b.key for m in members):
+        raise SpeakerError(REGROUPED)
+    step = getattr(b, 'step_volume', None)
+    if step is None:
+        raise SpeakerError('This speaker\u2019s volume can\u2019t be set')
+    locals_ = [split_id(m)[1] for m in members]
+    return vol.run(members, lambda deadline: step(local, locals_, direction, deadline))
 
 
 def play_item(group, item):
