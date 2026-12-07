@@ -1167,6 +1167,25 @@ class MixedBackendTests(HABase):
         self.assertTrue(snap['rooms'])
         self.assertTrue(all(r['backend'] == 'sonos' for r in snap['rooms']))
 
+    def status_rows(self):
+        from bdh_sdk import hooks
+        from speakers.plugin import spec
+        return {r['title']: r for r in hooks.run(spec, 'status')['rows']}
+
+    def test_group_with_a_hidden_sonos_alias_shows_no_stepper(self):
+        members = ['media_player.kitchen', 'media_player.den', 'media_player.dining_room']
+        for st in self.ha.states['lodge']:
+            if st['entity_id'] in members:
+                st['state'] = 'playing'
+                st['attributes']['group_members'] = members
+        row = next(r for t, r in self.status_rows().items() if 'Kitchen' in t)
+        self.assertEqual([a['id'] for a in row['actions']], ['pause', 'next'])
+        self.assertNotIn('stepper', row, 'the hidden alias is in the write set but not on the tile')
+
+    def test_group_without_an_alias_keeps_its_stepper(self):
+        row = next(r for t, r in self.status_rows().items() if 'Kitchen' in t)
+        self.assertIn('stepper', row)
+
     def test_room_picker_offers_one_system(self):
         snap = self.snap()
         self.assertEqual({r['backend'] for r in snap['rooms']}, {'sonos', 'ha'})
@@ -1503,6 +1522,8 @@ from unittest.mock import ANY  # noqa: E402
 
 from speakers import volume as vol  # noqa: E402
 
+_REAL_STRICT_CAP = quiet.strict_cap_for
+
 
 def wait_idle(timeout=20):
     """Wait until no volume worker is running (every pool slot is free)."""
@@ -1606,8 +1627,8 @@ class VolumeFenceTests(SimpleTestCase):
 
     def test_unknown_keeps_the_fence(self):
         def unknown(deadline):
-            raise vol.Unknown('Volume changed in 1 of 2 rooms')
-        self.assertEqual(vol.run(['a'], unknown), 'Volume changed in 1 of 2 rooms')
+            raise vol.Unknown('Volume changed on 1 of 2 speakers')
+        self.assertEqual(vol.run(['a'], unknown), 'Volume changed on 1 of 2 speakers')
         self.finished(['a'])
         self.assertTrue(vol.fenced(['a']))
         with self.assertRaisesMessage(SpeakerError, vol.WAITING):
@@ -2078,18 +2099,18 @@ class HAVolumeTests(TestCase):
         self.group(0.35, 0.35)
         self.broker.service = {KITCHEN: 'ok_unapplied', DEN: 'ok_unapplied'}
         self.broker.readback = {KITCHEN: 0.30, DEN: 0.50}  # averages 40, the target
-        self.assertEqual(self.tap(), 'Volume changed in 0 of 2 rooms')
+        self.assertEqual(self.tap(), 'Volume changed on 0 of 2 speakers')
         self.assertTrue(vol.fenced(self.members))
 
     def test_one_refused_member(self):
         self.group(0.35, 0.35, 0.35)
         self.broker.service = {DECK: 'refuse'}
-        self.assertEqual(self.tap(), 'Volume changed in 2 of 3 rooms')
+        self.assertEqual(self.tap(), 'Volume changed on 2 of 3 speakers \u2013 check Speakers')
 
     def test_downstream_timeout_is_unknown_and_fenced(self):
         self.group(0.35, 0.35)
         self.broker.service = {DEN: 'timeout'}
-        self.assertEqual(self.tap(), 'Volume changed in 1 of 2 rooms \u2013 check Speakers')
+        self.assertEqual(self.tap(), 'Volume changed on 1 of 2 speakers \u2013 check Speakers')
         wait_idle()
         self.assertTrue(vol.fenced(self.members))
         with self.assertRaisesMessage(SpeakerError, vol.WAITING):
@@ -2113,15 +2134,7 @@ class HAVolumeTests(TestCase):
     def test_lagging_readback_is_not_confirmed(self):
         self.group(0.35, 0.35)
         self.broker.readback = {DEN: 0.35}
-        self.assertEqual(self.tap(), 'Volume changed in 1 of 2 rooms')
-
-    def test_all_refused_sends_nothing_more_and_drops_the_fence(self):
-        self.group(0.35, 0.35)
-        self.broker.service = {KITCHEN: 'refuse', DEN: 'refuse'}
-        with self.assertRaises(vol.Refused):
-            self.tap()
-        wait_idle()
-        self.assertFalse(vol.fenced(self.members))
+        self.assertEqual(self.tap(), 'Volume changed on 1 of 2 speakers')
 
     def test_ineligible_member_refuses_with_zero_writes(self):
         eids = self.group(0.35, 0.35)
@@ -2227,11 +2240,11 @@ class TileStepperTests(TestCase):
     @patch('speakers.homepage.service.step_volume', return_value=None)
     def test_steps_reach_the_exact_group(self, step):
         self.assertIsNone(self.press(vsnap(40), rid(DR), 'vol_down'))
-        step.assert_called_once_with(DR, [DR, TD], vol.DOWN)
+        step.assert_called_once_with(DR, [DR, TD], vol.DOWN, deadline=ANY)
         step.reset_mock()
-        step.return_value = 'Volume changed in 1 of 2 rooms'  # the hub shows it
+        step.return_value = 'Volume changed on 1 of 2 speakers'  # the hub shows it
         self.assertIn('1 of 2', str(self.press(vsnap(40), rid(DR), 'vol_up')))
-        step.assert_called_once_with(DR, [DR, TD], vol.UP)
+        step.assert_called_once_with(DR, [DR, TD], vol.UP, deadline=ANY)
 
     @patch('speakers.homepage.service.step_volume')
     def test_unknown_or_stale_steps_are_refused(self, step):
@@ -2255,7 +2268,7 @@ class StrictQuietCapTests(TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.real = real = quiet.compute
-        p = patch('speakers.quiet.compute', side_effect=lambda now=None, deadline=None: real(at(23), deadline))
+        p = patch('speakers.quiet.compute', side_effect=lambda now=None, deadline=None, cfg=None, tz=None: real(at(23), deadline, cfg, tz))
         self.compute = p.start()
         self.addCleanup(p.stop)
 
@@ -2263,7 +2276,7 @@ class StrictQuietCapTests(TestCase):
         deadline = time.monotonic() + 2
         self.assertEqual(quiet.strict_cap_for(['Top Deck', 'Hot Tub'], deadline), 25)
         self.assertIsNone(quiet.strict_cap_for(['Top Deck', 'Dining Room'], deadline))
-        self.compute.assert_called_with(deadline=deadline)
+        self.assertEqual(self.compute.call_args.kwargs['deadline'], deadline)
 
     def test_lifted_means_no_cap(self):
         quiet.lift(True, now=at(23))
@@ -2283,3 +2296,179 @@ class StrictQuietCapTests(TestCase):
         with patch('speakers.quiet.app_state', return_value=state):
             self.real(at(23), deadline=123.0)
         state.get.assert_called_once_with(quiet.OVERRIDE_KEY, deadline=123.0)
+
+
+# ------------------------------------------------- review round 2 (#22, 7471190162)
+
+class ScriptedHA(FakeHA):
+    """FakeHA whose reads copy the states when they start, and can be held.
+
+    ``hold[instance] = (gate, reached)``: the next read of that instance sets
+    ``reached`` and waits for ``gate``, then returns what it copied at the start.
+    """
+
+    def __init__(self, states):
+        super().__init__(states)
+        self.hold, self.reads = {}, []
+
+    def get_all_states(self, instance=None, deadline=None):
+        copied = json.loads(json.dumps(self.states.get(instance, [])))
+        self.reads.append(instance)
+        held = self.hold.pop(instance, None)
+        if held:
+            held[1].set()
+            held[0].wait(10)
+        return copied
+
+
+K_HA, D_HA = 'ha:lodge:media_player.kitchen', 'ha:lodge:media_player.den'
+
+
+@override_settings(BDH_SPEAKERS_BACKENDS=['sonos'])
+class SonosSendBoundaryTests(TestCase):
+    setUp, step, sets = SonosVolumeTests.setUp, SonosVolumeTests.step, SonosVolumeTests.sets
+
+    def test_regroup_during_the_policy_read_is_refused_before_the_write(self):
+        def regroup(names, deadline):
+            self.ht.join(self.dr)  # Hot Tub joins after the first topology read
+            return None
+        self.policy.side_effect = regroup
+        with self.assertRaisesMessage(vol.Refused, 'regrouped'):
+            self.step(vol.UP)
+        self.assertEqual(self.sets(), [])
+
+    def test_new_coordinator_with_the_same_rooms_is_refused(self):
+        def handoff(names, deadline):
+            for z in (self.dr, self.td):
+                z.group.coordinator = self.td  # Top Deck now leads the same two rooms
+            return None
+        self.policy.side_effect = handoff
+        with self.assertRaisesMessage(vol.Refused, 'regrouped'):
+            self.step(vol.UP)
+        self.assertEqual(self.sets(), [])
+
+
+@override_settings(BDH_SPEAKERS_BACKENDS=['ha'])
+class HAAmbiguousErrorTests(TestCase):
+    setUp, group, tap = HAVolumeTests.setUp, HAVolumeTests.group, HAVolumeTests.tap
+
+    def test_a_4xx_from_every_member_keeps_the_fence_until_a_read(self):
+        self.group(0.35, 0.35)
+        self.broker.service = {KITCHEN: 'refuse', DEN: 'refuse'}
+        msg = self.tap()
+        self.assertEqual(msg, 'Volume changed on 0 of 2 speakers \u2013 check Speakers')
+        wait_idle()
+        self.assertTrue(vol.fenced(self.members), 'a 4xx may still have been applied')
+        n = len(self.broker.calls)
+        with self.assertRaisesMessage(SpeakerError, vol.WAITING):
+            self.tap()
+        self.assertEqual(len(self.broker.calls), n)
+        service.snapshot(force=True)  # the read back
+        self.assertFalse(vol.fenced(self.members))
+
+    def test_a_4xx_that_did_apply_is_confirmed_by_the_read_back(self):
+        self.group(0.35, 0.35)
+        self.broker.service = {DEN: 'refuse'}
+        self.broker.readback = {DEN: 0.40}  # e.g. a proxy timed out after HA applied it
+        self.assertIsNone(self.tap())
+
+
+class TileBudgetTests(TestCase):
+    setUp, wire, row = TileStepperTests.setUp, TileStepperTests.wire, TileStepperTests.row
+
+    @patch.object(vol, 'BUDGET', 0.5)
+    @patch('speakers.homepage.service.step_volume', return_value=None)
+    def test_the_budget_starts_at_hook_entry(self, step):
+        def slow(*a, **kw):
+            time.sleep(0.3)
+            return vsnap(40)
+        start = time.monotonic()
+        with patch('speakers.homepage.service.snapshot', side_effect=slow):
+            from bdh_sdk import hooks
+            from speakers.plugin import spec
+            hooks.run(spec, 'run_action', row_id=rid(DR), action_id='vol_up')
+        deadline = step.call_args.kwargs.get('deadline')
+        self.assertIsNotNone(deadline, 'the step gets the deadline set at hook entry')
+        self.assertLessEqual(deadline, start + 0.5 + 0.05)
+
+    def test_no_time_left_sends_nothing(self):
+        calls = []
+        with self.assertRaises(vol.Refused):
+            vol.run(['a'], lambda d: calls.append(d), deadline=time.monotonic() - 0.01)
+        wait_idle()
+        self.assertEqual(calls, [])
+        self.assertFalse(vol.fenced(['a']))
+
+    def test_above_the_cap_shows_the_real_level(self):
+        self.cap.return_value = 27
+        st = self.row(vsnap(30))['stepper']
+        self.assertEqual((st['text'], st['up'].get('disabled'), st['down'].get('disabled')), ('Max 30%', True, None))
+
+
+class StrictQuietParseTests(TestCase):
+    """quiet.strict_cap_for: values that are present must be valid; nothing is defaulted over them."""
+
+    def setUp(self):
+        quiet.app_state(quiet.APP_ID).delete(quiet.OVERRIDE_KEY)
+        quiet.invalidate()
+        env = patch.dict(os.environ, QUIET_ENV)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('BDH_HUB_LOCATION', None)
+
+    def cap(self, names=('Top Deck',), now=None):
+        return quiet.strict_cap_for(list(names), time.monotonic() + 2, now=now or at(23))
+
+    def test_valid_policy(self):
+        self.assertEqual(self.cap(), 25)
+        self.assertIsNone(self.cap(('Top Deck', 'Dining Room')))
+        self.assertIsNone(self.cap(now=at(12)))
+
+    def test_malformed_values_are_unavailable(self):
+        bad = {'BDH_SPEAKERS_QUIET_START': ('25:00', 'ten', '22', ''),
+               'BDH_SPEAKERS_QUIET_END': ('7am', '07:61'),
+               'BDH_SPEAKERS_QUIET_LIMIT': ('150', '-1', 'abc', '25.5'),
+               'BDH_SPEAKERS_QUIET_ENABLED': ('maybe',),
+               'BDH_SPEAKERS_QUIET_ROOMS': ('["Top Deck"', '["Top Deck", 3]'),
+               'BDH_HUB_LOCATION': ('{"timezone": "Mars/Olympus"}', '{"timezone": 7}', '[1]', '{bad')}
+        for key, values in bad.items():
+            for value in values:
+                with self.subTest(key=key, value=value), patch.dict(os.environ, {key: value}):
+                    with self.assertRaises(quiet.PolicyUnavailable):
+                        self.cap()
+
+    def test_the_hub_time_zone_is_used(self):
+        with patch.dict(os.environ, {'BDH_HUB_LOCATION': '{"timezone": "America/Vancouver"}'}):
+            self.assertIsNone(self.cap(now=at(23)), '15:00 in Vancouver: outside quiet hours')
+            self.assertEqual(self.cap(now=at(7)), 25, '23:00 in Vancouver')
+
+    def test_absent_values_take_the_defaults(self):
+        for key in ('BDH_SPEAKERS_QUIET_START', 'BDH_SPEAKERS_QUIET_END', 'BDH_SPEAKERS_QUIET_LIMIT'):
+            os.environ.pop(key)
+        self.assertEqual(self.cap(), 25)
+
+
+@override_settings(BDH_SPEAKERS_BACKENDS=['sonos'])
+class SonosMalformedPolicyTests(TestCase):
+    """Malformed quiet hours, read for real: Up writes nothing, Down still works."""
+    step, sets = SonosVolumeTests.step, SonosVolumeTests.sets
+
+    def setUp(self):
+        SonosVolumeTests.setUp(self)
+        p = patch('speakers.quiet.strict_cap_for', _REAL_STRICT_CAP)  # the real policy read
+        p.start()
+        self.addCleanup(p.stop)
+        quiet.app_state(quiet.APP_ID).delete(quiet.OVERRIDE_KEY)
+        env = patch.dict(os.environ, {**QUIET_ENV, 'BDH_SPEAKERS_QUIET_START': '25:00'})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_up_writes_nothing_down_works(self):
+        self.stub.volume = 20
+        with self.assertRaisesMessage(vol.Refused, vol.NO_POLICY):
+            self.step(vol.UP)
+        self.assertEqual(self.sets(), [])
+        self.stub.volume = 20
+        self.assertIsNone(self.step(vol.DOWN))
+        self.assertEqual(self.sets(), ['SetGroupVolume'])
+        self.assertEqual(self.stub.volume, 15)

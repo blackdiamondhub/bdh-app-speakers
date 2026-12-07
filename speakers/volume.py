@@ -52,6 +52,7 @@ AT_LIMIT = 'At the quiet-hours limit'
 AT_MAX = 'Already at 100%'
 AT_MIN = 'Already at 0%'
 NO_POLICY = 'Couldn\u2019t check the quiet-hours limit'
+TOO_SLOW = 'The speakers took too long; try again'
 UNKNOWN = 'The speakers didn\u2019t answer in time; check Speakers'
 
 _pool = ThreadPoolExecutor(max_workers=POOL_SIZE, thread_name_prefix='speakers-vol')
@@ -133,16 +134,21 @@ def _finished(fence, future):
     _slots.release()  # last: a free slot means this worker is fully done
 
 
-def run(rooms, work):
+def run(rooms, work, deadline=None):
     """Run ``work(deadline)`` for a step on ``rooms``; returns its message (None = done).
 
-    ``work`` raises :class:`Refused` when it sent nothing, :class:`Unknown`
-    (or anything else) when it may have.
+    ``deadline`` (``time.monotonic()``) is set when the tile's hook starts, so
+    the lookups before the step count against the same budget. ``work``
+    raises :class:`Refused` when it sent nothing, :class:`Unknown` (or
+    anything else) when it may have.
     """
-    deadline = time.monotonic() + BUDGET
+    if deadline is None:
+        deadline = time.monotonic() + BUDGET
     rooms = tuple(dict.fromkeys(rooms))
     if not rooms:
         raise SpeakerError('Unknown speaker group')
+    if time.monotonic() >= deadline:
+        raise Refused(TOO_SLOW)  # no time left: nothing reserved, nothing sent
     fence = Fence(rooms)
     with _lock:
         if any(r in _fences for r in rooms):

@@ -153,6 +153,8 @@ def volume_level(group, rooms):
     online and can have its volume set, and its level was read just now (not
     a fallback). Each tap reads the speakers again (speakers.volume).
     """
+    if group.get('can_step') is False:
+        return None  # a hidden room is in the group (service._drop_members)
     if group.get('state') not in PLAYING or not group.get('volume_fresh'):
         return None
     level = group.get('volume')
@@ -260,6 +262,7 @@ def resumed(gids):
 
 def run_action(rid, action_id):
     now = time.time()
+    deadline = time.monotonic() + vol.BUDGET  # the tile budget covers the lookups too
     if rid:
         if action_id not in ('play', 'pause', 'next', VOL_DOWN, VOL_UP):
             raise SpeakerError('Unknown action')
@@ -271,7 +274,8 @@ def run_action(rid, action_id):
             # Homepage only (the hub never offers stepper ids to the assistant or MCP).
             # The live group, level and limit are read again for the step.
             try:
-                return service.step_volume(gid, members, vol.UP if action_id == VOL_UP else vol.DOWN)
+                return service.step_volume(
+                    gid, members, vol.UP if action_id == VOL_UP else vol.DOWN, deadline=deadline)
             finally:
                 service.invalidate()
     state = _load()

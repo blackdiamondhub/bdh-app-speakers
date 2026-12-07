@@ -602,6 +602,11 @@ def step_volume(group_id, members, direction, deadline):
             target = vol.up_target(level, cap)
         else:
             target = vol.down_target(level)
+        # The group can change during the reads above: check it again right
+        # before the write, same coordinator and the same rooms, or send nothing.
+        coord2, names2 = _live_group(group_id, members, deadline)
+        if getattr(coord2, 'uid', None) != getattr(coord, 'uid', None) or sorted(names2) != sorted(names):
+            raise vol.Refused(REGROUPED)
         vol.check_deadline(deadline)
     except SpeakerError:
         raise

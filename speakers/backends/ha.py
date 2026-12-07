@@ -395,17 +395,14 @@ class HomeAssistantBackend(Backend):
                 continue
             if ok:
                 outcome[m] = 'accepted'
-            elif str(err or '').startswith('HA returned 4'):
-                log.info('volume_set %s refused: %s', m, err)
-                outcome[m] = 'refused'
-            else:
+            else:  # even a 4xx may have been applied by the integration: read it back
                 log.info('volume_set %s: %s', m, err)
                 outcome[m] = 'unknown'
         if all(o == 'refused' for o in outcome.values()):
             raise vol.Refused('Home Assistant didn\u2019t accept that')
         confirmed = 0
         for m in live:
-            if outcome[m] != 'accepted' or time.monotonic() >= deadline:
+            if outcome[m] == 'refused' or time.monotonic() >= deadline:
                 continue
             try:
                 now = ha.get_entity_state(m, instance=instance, deadline=deadline)
@@ -414,9 +411,10 @@ class HomeAssistantBackend(Backend):
             got = ((now or {}).get('attributes') or {}).get('volume_level')
             if isinstance(got, (int, float)) and not isinstance(got, bool) and round(float(got) * 100) == target:
                 confirmed += 1
+                outcome[m] = 'accepted'  # observed at the target
         if confirmed == len(live):
             return None
-        message = f'Volume changed in {confirmed} of {len(live)} rooms'
+        message = f'Volume changed on {confirmed} of {len(live)} speakers'
         if 'unknown' in outcome.values():
             message += ' \u2013 check Speakers'
         raise vol.Unknown(message)

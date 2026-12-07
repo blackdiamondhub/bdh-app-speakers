@@ -133,6 +133,10 @@ def _drop_members(groups, rooms, hidden):
                         if r['uid'] == m:
                             r['group'] = new_id
             g = {**g, 'id': new_id}
+        if len(members) != len(g['members']):
+            # A hidden alias is still in the speakers' group, so a step would
+            # write to a room the tile doesn't show: no stepper for it.
+            g = {**g, 'can_step': False}
         out.append({**g, 'members': members})
     return out
 
@@ -225,7 +229,7 @@ def transport_exact(group, members, op):
     b.transport(local, op)
 
 
-def step_volume(group, members, direction):
+def step_volume(group, members, direction, deadline=None):
     """A tile volume step on ``group`` with exactly ``members``; see :mod:`speakers.volume`.
 
     Returns None when the new level was read back, else a message for the tile.
@@ -237,7 +241,7 @@ def step_volume(group, members, direction):
     if step is None:
         raise SpeakerError('This speaker\u2019s volume can\u2019t be set')
     locals_ = [split_id(m)[1] for m in members]
-    return vol.run(members, lambda deadline: step(local, locals_, direction, deadline))
+    return vol.run(members, lambda d: step(local, locals_, direction, d), deadline=deadline)
 
 
 def play_item(group, item):
