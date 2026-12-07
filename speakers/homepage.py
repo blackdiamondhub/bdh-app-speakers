@@ -5,6 +5,8 @@ lists groups that are playing, plus groups that stopped playing within the
 last ``pause_grace`` minutes (so a quick pause can be undone from the tile).
 Groups that were already paused when we first saw them are never listed.
 """
+import base64
+import binascii
 import logging
 import time
 
@@ -84,11 +86,45 @@ def _track(snap, now):
     return state
 
 
+ROW_PREFIX = 'g-'
+
+
+def row_id(gid):
+    """A tile row id for group ``gid``: the hub only takes ``[-a-zA-Z0-9_]+``.
+
+    Group ids carry their backend (``sonos:RINCON_…``, ``ha:<instance>:media_player.x``),
+    so they are base32-encoded: reversible, one row id per group id.
+    """
+    return ROW_PREFIX + base64.b32encode(str(gid).encode('utf-8')).decode('ascii').rstrip('=').lower()
+
+
+def group_id(rid):
+    """The group id behind tile row ``rid``; SpeakerError for anything else."""
+    rid = str(rid or '')
+    body = rid[len(ROW_PREFIX):].upper()
+    if not rid.startswith(ROW_PREFIX) or not body:
+        raise SpeakerError('Unknown speaker group')
+    try:
+        gid = base64.b32decode(body + '=' * (-len(body) % 8)).decode('utf-8')
+    except (binascii.Error, ValueError):
+        raise SpeakerError('Unknown speaker group') from None
+    if not gid or row_id(gid) != rid:
+        raise SpeakerError('Unknown speaker group')
+    return gid
+
+
+def _current_group(gid):
+    """``gid`` if it is a group the tile can show right now, else SpeakerError."""
+    if not any(g['id'] == gid for g in _music(service.snapshot())):
+        raise SpeakerError('That group isn\u2019t playing any more')
+    return gid
+
+
 def _row(group, labels, playing):
     title = ' + '.join(labels.get(u, u) for u in group['members'])
     detail = ' – '.join(x for x in (group.get('title'), group.get('artist')) if x)
     return StatusRow(
-        id=group['id'], title=title, detail=detail, image=group.get('art') or '',
+        id=row_id(group['id']), title=title, detail=detail, image=group.get('art') or '',
         dimmed=not playing, actions=(PAUSE if playing else PLAY, NEXT),
     )
 
@@ -151,17 +187,19 @@ def resumed(gids):
     _save(state)
 
 
-def run_action(row_id, action_id):
+def run_action(rid, action_id):
     now = time.time()
+    if rid:
+        if action_id not in ('play', 'pause', 'next'):
+            raise SpeakerError('Unknown action')
+        gid = _current_group(group_id(rid))
     state = _load()
     try:
-        if row_id:
-            if action_id not in ('play', 'pause', 'next'):
-                raise SpeakerError('Unknown action')
-            service.transport(row_id, action_id)
+        if rid:
+            service.transport(gid, action_id)
             if action_id != 'next':
-                _expect(state, row_id, action_id, now)
-            state['resume'].pop(row_id, None)
+                _expect(state, gid, action_id, now)
+            state['resume'].pop(gid, None)
         elif action_id == 'pause_all':
             playing = list(state['playing'])
             service.pause_all()
