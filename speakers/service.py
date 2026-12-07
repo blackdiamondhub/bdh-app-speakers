@@ -13,6 +13,7 @@ from bdh_sdk.plugins import as_list
 
 from . import backends
 from .backends import SpeakerError, split_id
+from .backends.base import REGROUPED
 from .conf import presets, room_rank, setting
 
 log = logging.getLogger(__name__)
@@ -193,6 +194,27 @@ def speaker_choices():
 
 def transport(group, op):
     b, local = _resolve(group)
+    b.transport(local, op)
+
+
+def transport_exact(group, members, op):
+    """:func:`transport` for a tile row: only if ``group`` still leads exactly ``members``.
+
+    The check is made against the live topology at dispatch (Sonos asks the
+    speakers; other systems re-read their state). A group that changed is
+    refused, never redirected to the group its leader joined.
+    """
+    b, local = _resolve(group)
+    if not members or any(split_id(m)[0] != b.key for m in members):
+        raise SpeakerError(REGROUPED)
+    exact = getattr(b, 'transport_exact', None)
+    if exact is not None:
+        exact(local, [split_id(m)[1] for m in members], op)
+        return
+    b.invalidate()
+    live = next((g for g in snapshot(force=True)['groups'] if g['id'] == group), None)
+    if live is None or set(live['members']) != set(members):
+        raise SpeakerError(REGROUPED)
     b.transport(local, op)
 
 
