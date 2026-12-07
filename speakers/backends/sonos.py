@@ -16,7 +16,7 @@ from bdh_sdk.storage import app_state
 
 from .. import quiet
 from ..conf import APP_ID, DEFAULT_PRESETS, FLOOR_ORDER, _meta, presets, room_layout, setting  # noqa: F401
-from .base import Backend, SpeakerError, split_id
+from .base import REGROUPED, Backend, SpeakerError, split_id
 
 log = logging.getLogger(__name__)
 
@@ -496,8 +496,45 @@ def pause_all():
             log.info('pause failed for %s', c.player_name, exc_info=True)
 
 
+def _live_group(group_id, members):
+    """The live group led by ``group_id``, only if its rooms are exactly ``members``.
+
+    Read from the speakers now, not the snapshot: a tile row drawn before a
+    regroup must not reach whichever group its old leader has since joined.
+    """
+    zs = zones()
+    if not zs:
+        raise SonosError(REGROUPED)
+    any_zone = next(iter(zs.values()))
+    try:
+        any_zone.zone_group_state.clear_cache()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        groups = list(any_zone.all_groups)
+    except Exception:  # noqa: BLE001
+        log.info('live Sonos topology unavailable', exc_info=True)
+        raise SonosError('Couldn\u2019t reach the speakers') from None
+    for g in groups:
+        if g.coordinator.uid != group_id:
+            continue
+        live = {m.uid for m in _members(g)}
+        if live == set(members) and live & set(zs):
+            return g
+        break
+    raise SonosError(REGROUPED)
+
+
+def transport_exact(group_id, members, op):
+    """:func:`transport` on the group led by ``group_id`` with exactly ``members``; no redirect."""
+    _run(_live_group(group_id, members).coordinator, op)
+
+
 def transport(group_id, op):
-    c = _group(group_id).coordinator
+    _run(_group(group_id).coordinator, op)
+
+
+def _run(c, op):
     if op in ('play', 'pause') and _on_input(c):
         raise SonosError('This speaker is playing the TV')
     if op == 'play':
@@ -565,6 +602,9 @@ class SonosBackend(Backend):
 
     def transport(self, group, op):
         transport(group, op)
+
+    def transport_exact(self, group, members, op):
+        transport_exact(group, members, op)
 
     def play_item(self, group, item):
         play_item(group, item)

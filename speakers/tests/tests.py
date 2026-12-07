@@ -627,6 +627,11 @@ HT = 'ha:lodge:media_player.hot_tub'
 HT_MI = 'ha:mi:media_player.hot_tub'
 
 
+def rid(gid, members=None):
+    from speakers import homepage
+    return homepage.row_id(gid, members or ([DR, TD] if gid == DR else [gid]))
+
+
 def snap(*states):
     """A snapshot with groups DR (Dining Room + Top Deck, Sonos) and HT (Hot Tub, HA)."""
     rooms = [{'uid': DR, 'label': 'Dining'}, {'uid': TD, 'label': 'Top Deck'},
@@ -652,13 +657,12 @@ class HomepageTileTests(TestCase):
             return homepage.status()
 
     def test_lists_only_playing_groups(self):
-        from speakers import homepage
         s = self.status('PLAYING', 'PAUSED_PLAYBACK')
         self.assertEqual(s.text, '1 playing')
         self.assertEqual(s.refresh, 3)
         (row,) = s.rows
         self.assertEqual((row.id, row.title, row.detail),
-                         (homepage.row_id(DR), 'Dining + Top Deck', 'Song – Band'))
+                         (rid(DR), 'Dining + Top Deck', 'Song – Band'))
         self.assertEqual([a.id for a in row.actions], ['pause', 'next'])
         self.assertEqual([a.id for a in s.actions], ['pause_all'])
 
@@ -685,13 +689,13 @@ class HomepageTileTests(TestCase):
         self.now += 2
         self.assertIsNone(self.status('PAUSED_PLAYBACK', 'STOPPED'))
 
-    @patch('speakers.homepage.service.transport')
+    @patch('speakers.homepage.service.transport_exact')
     def test_row_pause_shows_at_once(self, transport):
         from speakers import homepage
         self.status('PLAYING', 'STOPPED')
         with patch('speakers.homepage.service.snapshot', return_value=snap('PLAYING', 'STOPPED')):
-            homepage.run_action(homepage.row_id(DR), 'pause')
-        transport.assert_called_once_with(DR, 'pause')
+            homepage.run_action(rid(DR), 'pause')
+        transport.assert_called_once_with(DR, [DR, TD], 'pause')
         s = self.status('PLAYING', 'STOPPED')  # speakers haven't caught up yet
         self.assertTrue(s.rows[0].dimmed)
 
@@ -708,12 +712,12 @@ class HomepageTileTests(TestCase):
         homepage.run_action('', 'resume')
         self.assertEqual(sorted(c.args for c in transport.call_args_list), sorted([(DR, 'play'), (HT, 'play')]))
 
-    @patch('speakers.homepage.service.transport')
+    @patch('speakers.homepage.service.transport_exact')
     def test_unknown_action(self, transport):
         from speakers import homepage
         with patch('speakers.homepage.service.snapshot', return_value=snap('PLAYING', 'PLAYING')):
             with self.assertRaises(SpeakerError):
-                homepage.run_action(homepage.row_id(DR), 'format_disk')
+                homepage.run_action(rid(DR), 'format_disk')
         transport.assert_not_called()
 
     def test_snapshot_failure_hides_status(self):
@@ -727,7 +731,7 @@ class HomepageTileTests(TestCase):
         data['groups'][0]['tv'] = True
         with patch('speakers.homepage.service.snapshot', return_value=data):
             s = homepage.status()
-        self.assertEqual([r.id for r in s.rows], [homepage.row_id(HT)])
+        self.assertEqual([r.id for r in s.rows], [rid(HT)])
 
 
 class TileWireTests(TestCase):
@@ -778,11 +782,11 @@ class TileWireTests(TestCase):
             homepage.status()  # DR is now recently paused
         value = self.wire(snap('PAUSED_PLAYBACK', 'PLAYING'))
         rows = {r['id']: r for r in value['rows']}
-        self.assertEqual([a['id'] for a in rows[homepage.row_id(DR)]['actions']], ['play', 'next'])
-        self.assertTrue(rows[homepage.row_id(DR)]['dimmed'])
-        self.assertEqual([a['id'] for a in rows[homepage.row_id(HT)]['actions']], ['pause', 'next'])
+        self.assertEqual([a['id'] for a in rows[rid(DR)]['actions']], ['play', 'next'])
+        self.assertTrue(rows[rid(DR)]['dimmed'])
+        self.assertEqual([a['id'] for a in rows[rid(HT)]['actions']], ['pause', 'next'])
 
-    @patch('speakers.homepage.service.transport')
+    @patch('speakers.homepage.service.transport_exact')
     def test_wire_buttons_act_on_the_exact_group(self, transport):
         data = snap('PLAYING', 'PLAYING')
         data['rooms'].append({'uid': HT_MI, 'label': 'Hot Tub (MI)'})
@@ -791,42 +795,127 @@ class TileWireTests(TestCase):
         value = self.wire(data)
         ids = [r['id'] for r in value['rows']]
         self.assertEqual(len(set(ids)), 3, 'two HA instances with the same entity need their own rows')
-        for rid, gid in zip(ids, (DR, HT, HT_MI)):
+        for row, gid in zip(ids, (DR, HT, HT_MI)):
             for action in ('next', 'pause'):
                 transport.reset_mock()
-                self.press(data, rid, action)
-                transport.assert_called_once_with(gid, action)
+                self.press(data, row, action)
+                transport.assert_called_once_with(gid, [DR, TD] if gid == DR else [gid], action)
 
     def test_row_ids_round_trip(self):
         from bdh_sdk.hooks import _SLUG
         from speakers import homepage
         for gid in (DR, HT, HT_MI, 'RINCON_LEGACY01400', 'ha:x:media_player.k\u00fcche', 'a'):
-            rid = homepage.row_id(gid)
-            self.assertTrue(_SLUG.fullmatch(rid), rid)
-            self.assertEqual(homepage.group_id(rid), gid)
+            for members in ([gid], [gid, TD], [TD, gid]):
+                r = homepage.row_id(gid, members)
+                self.assertTrue(_SLUG.fullmatch(r), r)
+                self.assertEqual(homepage.group_id(r), gid)
+        self.assertEqual(homepage.row_id(DR, [DR, TD]), homepage.row_id(DR, [TD, DR]))
+        self.assertNotEqual(homepage.row_id(DR, [DR, TD]), homepage.row_id(DR, [DR]))
 
+    @patch('speakers.homepage.service.transport_exact')
     @patch('speakers.homepage.service.transport')
-    def test_bad_row_ids_are_refused(self, transport):
+    def test_bad_row_ids_are_refused(self, transport, exact):
         from speakers import homepage
-        good = homepage.row_id(DR)
-        for rid in ('DR', DR, 'g-', 'g-!!', good.upper(), good + '=', good + 'a', 'x' + good):
-            with self.subTest(rid=rid), self.assertRaises(SpeakerError):
-                self.press(snap('PLAYING', 'PLAYING'), rid, 'next')
+        good = rid(DR)
+        body = good.rsplit('-', 1)[0]
+        too_long = homepage.row_id('sonos:' + 'R' * 200, ['x'])
+        bad = ('DR', DR, 'g-', 'g-!!', good.upper(), good + '=', good + 'a', 'x' + good, body,
+               body + '-', body + '-AAAAAAAA', body + '-aaaa aaa', good.replace('-', '_'), too_long, None, '')
+        for r in bad:
+            with self.subTest(rid=r), self.assertRaises(SpeakerError):
+                self.press(snap('PLAYING', 'PLAYING'), r, 'next')
         transport.assert_not_called()
+        exact.assert_not_called()
 
+    @patch('speakers.homepage.service.transport_exact')
     @patch('speakers.homepage.service.transport')
-    def test_group_gone_since_the_tile_drew_is_refused(self, transport):
-        from speakers import homepage
-        rid = homepage.row_id(DR)
+    def test_group_gone_since_the_tile_drew_is_refused(self, transport, exact):
+        rid_dr = rid(DR)
         data = snap('PLAYING', 'PLAYING')
         data['groups'] = [g for g in data['groups'] if g['id'] != DR]
         with self.assertRaises(SpeakerError):
-            self.press(data, rid, 'next')
+            self.press(data, rid_dr, 'next')
         tv = snap('PLAYING', 'PLAYING')
         tv['groups'][0]['tv'] = True
         with self.assertRaises(SpeakerError):
-            self.press(tv, rid, 'pause')
+            self.press(tv, rid_dr, 'pause')
+        moved = snap('PLAYING', 'PLAYING')
+        moved['groups'][0]['members'] = [DR]  # Top Deck left since the tile drew
+        with self.assertRaisesMessage(SpeakerError, 'regrouped'):
+            self.press(moved, rid_dr, 'pause')
         transport.assert_not_called()
+        exact.assert_not_called()
+
+
+@override_settings(BDH_SPEAKERS_BACKENDS=['sonos'])
+class TileRegroupRoutingTests(TestCase):
+    """A tile row drawn before a regroup must not reach another group (#22 review).
+
+    Real homepage, service and Sonos routing over a fake topology; only the
+    speakers' own play/pause/next are mocks. Old code sent a stale row's
+    Pause/Skip to whichever group its old leader had joined.
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.zs = household()
+        self.dr, self.td, self.ht = self.zs[:3]
+        for z in self.zs:
+            z.play, z.pause, z.next = MagicMock(), MagicMock(), MagicMock()
+        self.dr.transport = self.ht.transport = 'PLAYING'
+        sonos._zones.clear()
+        sonos._zones.update({z.uid: z for z in self.zs[:3]})
+        sonos._zones_at = float('inf')
+        # The tile is drawn from this snapshot; it stays cached (stale) below.
+        from speakers import homepage
+        self.rows = {r.title: r.id for r in homepage.status().rows}
+        self.assertEqual(sorted(self.rows), ['Dining Room + Top Deck', 'Hot Tub'])
+
+    def tearDown(self):
+        reset()
+
+    def press(self, title, action):
+        from bdh_sdk import hooks
+        from speakers.plugin import spec
+        return hooks.run(spec, 'run_action', row_id=self.rows[title], action_id=action)
+
+    def device_calls(self):
+        return [(z.uid, op) for z in self.zs for op in ('play', 'pause', 'next') if getattr(z, op).called]
+
+    def test_unchanged_groups_reach_their_own_leader(self):
+        self.press('Hot Tub', 'next')
+        self.press('Dining Room + Top Deck', 'pause')
+        self.assertEqual(self.device_calls(), [('DR', 'pause'), ('HT', 'next')])
+
+    def test_old_leader_now_in_another_group_is_refused(self):
+        self.ht.join(self.dr)  # Hot Tub joins Dining Room; the tile still shows it on its own
+        for action in ('next', 'pause'):
+            with self.subTest(action=action), self.assertRaises(SpeakerError):
+                self.press('Hot Tub', action)
+        self.assertEqual(self.device_calls(), [])
+
+    def test_changed_members_are_refused(self):
+        self.td.unjoin()  # Dining Room still leads, but without Top Deck
+        for action in ('next', 'pause'):
+            with self.subTest(action=action), self.assertRaisesMessage(SpeakerError, 'regrouped'):
+                self.press('Dining Room + Top Deck', action)  # live check, then the row digest
+        self.assertEqual(self.device_calls(), [])
+
+    def test_new_leader_is_refused(self):
+        self.dr.unjoin()  # Top Deck now leads the old Dining Room group
+        with self.assertRaisesMessage(SpeakerError, 'regrouped'):
+            self.press('Dining Room + Top Deck', 'next')
+        self.assertEqual(self.device_calls(), [])
+
+    def test_recently_paused_group_can_still_play(self):
+        from speakers import homepage
+        self.dr.transport = 'PAUSED_PLAYBACK'
+        service.invalidate()
+        rows = {r.title: r for r in homepage.status().rows}
+        self.assertEqual([a.id for a in rows['Dining Room + Top Deck'].actions], ['play', 'next'])
+        self.press('Dining Room + Top Deck', 'play')
+        self.assertEqual(self.device_calls(), [('DR', 'play')])
 
 
 # ---------------------------------------------------------------- Home Assistant

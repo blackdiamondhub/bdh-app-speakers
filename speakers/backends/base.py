@@ -39,6 +39,10 @@ class SpeakerError(Exception):
     """A request the speakers can't carry out; the message is shown to the user."""
 
 
+# A tile button for a group whose rooms changed since the tile was drawn.
+REGROUPED = 'Those rooms were regrouped. Try again.'
+
+
 class Backend(ABC):
     key = ''
     label = ''

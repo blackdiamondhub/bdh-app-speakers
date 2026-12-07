@@ -7,7 +7,9 @@ Groups that were already paused when we first saw them are never listed.
 """
 import base64
 import binascii
+import hashlib
 import logging
+import re
 import time
 
 from bdh_sdk import ON, Action, Status, StatusRow
@@ -15,6 +17,7 @@ from django.core.cache import cache
 
 from . import service
 from .backends import SpeakerError
+from .backends.base import REGROUPED
 from .conf import setting
 
 log = logging.getLogger(__name__)
@@ -87,44 +90,64 @@ def _track(snap, now):
 
 
 ROW_PREFIX = 'g-'
+# Group ids are well under 150 characters; base32 makes that 240, plus the digest.
+MAX_ROW_ID = 320
+_ROW_RE = re.compile(r'g-([a-z2-7]+)-([a-z2-7]{8})')
 
 
-def row_id(gid):
-    """A tile row id for group ``gid``: the hub only takes ``[-a-zA-Z0-9_]+``.
+def _b32(raw):
+    return base64.b32encode(raw).decode('ascii').rstrip('=').lower()
+
+
+def members_digest(members):
+    """8 characters that change whenever the group's rooms change."""
+    return _b32(hashlib.sha256('\x1f'.join(sorted(map(str, members))).encode('utf-8')).digest()[:5])
+
+
+def row_id(gid, members):
+    """A tile row id for group ``gid`` with rooms ``members``: the hub only takes ``[-a-zA-Z0-9_]+``.
 
     Group ids carry their backend (``sonos:RINCON_…``, ``ha:<instance>:media_player.x``),
-    so they are base32-encoded: reversible, one row id per group id.
+    so they are base32-encoded: reversible, one row id per group id. The member
+    digest makes a row drawn before a regroup a different row from the group now.
     """
-    return ROW_PREFIX + base64.b32encode(str(gid).encode('utf-8')).decode('ascii').rstrip('=').lower()
+    return f'{ROW_PREFIX}{_b32(str(gid).encode("utf-8"))}-{members_digest(members)}'
 
 
-def group_id(rid):
-    """The group id behind tile row ``rid``; SpeakerError for anything else."""
+def parse_row(rid):
+    """``(group id, members digest)`` behind tile row ``rid``; SpeakerError for anything else."""
     rid = str(rid or '')
-    body = rid[len(ROW_PREFIX):].upper()
-    if not rid.startswith(ROW_PREFIX) or not body:
+    m = _ROW_RE.fullmatch(rid) if len(rid) <= MAX_ROW_ID else None
+    if not m:
         raise SpeakerError('Unknown speaker group')
+    body, digest = m.group(1).upper(), m.group(2)
     try:
         gid = base64.b32decode(body + '=' * (-len(body) % 8)).decode('utf-8')
     except (binascii.Error, ValueError):
         raise SpeakerError('Unknown speaker group') from None
-    if not gid or row_id(gid) != rid:
+    if not gid or _b32(gid.encode('utf-8')) != m.group(1):
         raise SpeakerError('Unknown speaker group')
-    return gid
+    return gid, digest
+
+
+def group_id(rid):
+    """The group id behind tile row ``rid``; SpeakerError for anything else."""
+    return parse_row(rid)[0]
 
 
 def _current_group(gid):
-    """``gid`` if it is a group the tile can show right now, else SpeakerError."""
-    if not any(g['id'] == gid for g in _music(service.snapshot())):
+    """The group ``gid`` as the tile shows it (playing or recently paused), else SpeakerError."""
+    group = next((g for g in _music(service.snapshot()) if g['id'] == gid), None)
+    if group is None:
         raise SpeakerError('That group isn\u2019t playing any more')
-    return gid
+    return group
 
 
 def _row(group, labels, playing):
     title = ' + '.join(labels.get(u, u) for u in group['members'])
     detail = ' – '.join(x for x in (group.get('title'), group.get('artist')) if x)
     return StatusRow(
-        id=row_id(group['id']), title=title, detail=detail, image=group.get('art') or '',
+        id=row_id(group['id'], group['members']), title=title, detail=detail, image=group.get('art') or '',
         dimmed=not playing, actions=(PAUSE if playing else PLAY, NEXT),
     )
 
@@ -192,11 +215,15 @@ def run_action(rid, action_id):
     if rid:
         if action_id not in ('play', 'pause', 'next'):
             raise SpeakerError('Unknown action')
-        gid = _current_group(group_id(rid))
+        gid, digest = parse_row(rid)
+        members = _current_group(gid)['members']
+        if members_digest(members) != digest:
+            raise SpeakerError(REGROUPED)
     state = _load()
     try:
         if rid:
-            service.transport(gid, action_id)
+            # Checked against the live topology at dispatch: no redirect after a regroup.
+            service.transport_exact(gid, members, action_id)
             if action_id != 'next':
                 _expect(state, gid, action_id, now)
             state['resume'].pop(gid, None)
