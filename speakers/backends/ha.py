@@ -16,8 +16,9 @@ from urllib.parse import quote
 from bdh_sdk import ha
 from bdh_sdk.plugins import as_list
 
+from .. import volume as vol
 from ..conf import _meta, setting
-from .base import Backend, SpeakerError, split_id
+from .base import REGROUPED, Backend, SpeakerError, split_id
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +43,8 @@ OPS = {'play': ('media_play', PLAY), 'pause': ('media_pause', PAUSE),
        'next': ('media_next_track', NEXT_TRACK), 'previous': ('media_previous_track', PREVIOUS_TRACK)}
 
 _lock = threading.Lock()
-_states = {}       # instance id -> (monotonic time, [media_player states])
+_states = {}       # instance id -> (monotonic time, [media_player states], read started)
+_failed = set()    # instances whose last read failed (their states are the last good ones)
 _art = OrderedDict()  # (instance, path) -> (monotonic time, bytes, content type)
 
 
@@ -144,6 +146,7 @@ class HomeAssistantBackend(Backend):
             hit = _states.get(instance)
             if hit and not force and time.monotonic() - hit[0] < STATES_TTL:
                 return hit[1]
+        started = time.monotonic()
         try:
             states = ha.get_all_states(instance=instance) or []
         except Exception as exc:  # noqa: BLE001
@@ -151,11 +154,19 @@ class HomeAssistantBackend(Backend):
             states = None
         if states is None:
             with _lock:
-                return _states.get(instance, (0, []))[1]
+                _failed.add(instance)
+                return _states.get(instance, (0, [], 0))[1]
         players = [s for s in states if str(s.get('entity_id', '')).startswith('media_player.')]
         with _lock:
-            _states[instance] = (time.monotonic(), players)
+            _states[instance] = (time.monotonic(), players, started)
+            _failed.discard(instance)
         return players
+
+    def _read(self, instance):
+        """``(fresh, read started)`` of the states :meth:`_players` last gave for ``instance``."""
+        with _lock:
+            hit = _states.get(instance)
+            return instance not in _failed and hit is not None, hit[2] if hit else 0.0
 
     def _all(self, force=False):
         """[(instance dict, {entity_id: state})] for every instance."""
@@ -188,6 +199,7 @@ class HomeAssistantBackend(Backend):
         rooms, groups = [], []
         for inst, players in self._all(force):
             iid = inst['id']
+            fresh, read_at = self._read(iid)
 
             def lid(eid, iid=iid):
                 return local_id(iid, eid)
@@ -251,6 +263,8 @@ class HomeAssistantBackend(Backend):
                     'volume': round(sum(mvols) / len(mvols)) if mvols else 0,
                     'tv': tv,
                     'can_pause': bool(feats & PAUSE) and not tv,
+                    'volume_fresh': fresh,
+                    'read_at': read_at,
                 })
         return {'rooms': rooms, 'groups': groups}
 
@@ -322,6 +336,112 @@ class HomeAssistantBackend(Backend):
                 done = True
         if not done:
             raise SpeakerError('This speaker\u2019s volume can\u2019t be set')
+
+    def step_volume(self, group, members, direction, deadline):
+        """One tile volume step: every member to the same level; see :mod:`speakers.volume`.
+
+        As the Speakers page's group slider, each member is set to the step
+        from the members' average. Every member must still be in the group and
+        able to take it; nothing is sent otherwise. Each write is classified
+        (accepted / refused by HA / unknown) and each accepted member is read
+        back: only its own level equal to the target confirms it.
+        """
+        instance, eid = parse_id(group)
+        want = set()
+        for m in members:
+            inst, e = parse_id(m)
+            if inst != instance:
+                raise vol.Refused(REGROUPED)
+            want.add(e)
+        try:
+            states = ha.get_all_states(instance=instance, deadline=deadline) or []
+        except Exception:  # noqa: BLE001
+            log.info('volume step: %s states failed', instance, exc_info=True)
+            raise vol.Refused('Couldn\u2019t reach Home Assistant') from None
+        players = {s.get('entity_id'): s for s in states
+                   if str(s.get('entity_id', '')).startswith('media_player.')}
+        st = players.get(eid)
+        if st is None:
+            raise vol.Refused(REGROUPED)
+        live = [m for m in self._members(instance, eid, st) if m in players]
+        if set(live) != want:
+            raise vol.Refused(REGROUPED)
+        attrs = st.get('attributes') or {}
+        if st.get('state') not in ('playing', 'buffering'):
+            raise vol.Refused('That group isn\u2019t playing any more')
+        if _is_input(attrs.get('source')) or _is_input(attrs.get('app_name')):
+            raise vol.Refused('This speaker is playing the TV')
+        levels = []
+        for m in live:
+            level = (players[m].get('attributes') or {}).get('volume_level')
+            if (players[m].get('state') in OFFLINE or not _features(players[m]) & VOLUME_SET
+                    or isinstance(level, bool) or not isinstance(level, (int, float))):
+                raise vol.Refused('This speaker\u2019s volume can\u2019t be set')
+            levels.append(round(float(level) * 100))
+        level = round(sum(levels) / len(levels))
+        target = vol.up_target(level) if direction == vol.UP else vol.down_target(level)
+
+        outcome = {}
+        skipped = 0
+        for i, m in enumerate(live):
+            if time.monotonic() >= deadline:
+                outcome[m] = 'refused'  # never sent
+                continue
+            if i and not self._still_grouped(instance, eid, want, deadline):
+                # Regrouped mid-step: never send to a room that may have left.
+                for rest in live[i:]:
+                    outcome[rest] = 'refused'
+                skipped = len(live) - i
+                log.info('volume step: %s regrouped after %d send(s); %d not sent', eid, i, skipped)
+                break
+            try:
+                ok, err = ha.call_service('media_player', 'volume_set', m, {'volume_level': target / 100},
+                                          instance=instance, deadline=deadline)
+            except Exception:  # noqa: BLE001 - the RPC failed or timed out: may have been sent
+                log.info('volume_set %s: no answer', m, exc_info=True)
+                outcome[m] = 'unknown'
+                continue
+            if ok:
+                outcome[m] = 'accepted'
+            else:  # even a 4xx may have been applied by the integration: read it back
+                log.info('volume_set %s: %s', m, err)
+                outcome[m] = 'unknown'
+        if all(o == 'refused' for o in outcome.values()):
+            raise vol.Refused('Home Assistant didn\u2019t accept that')
+        confirmed = 0
+        for m in live:
+            if outcome[m] == 'refused' or time.monotonic() >= deadline:
+                continue
+            try:
+                now = ha.get_entity_state(m, instance=instance, deadline=deadline)
+            except Exception:  # noqa: BLE001
+                now = None
+            got = ((now or {}).get('attributes') or {}).get('volume_level')
+            if isinstance(got, (int, float)) and not isinstance(got, bool) and round(float(got) * 100) == target:
+                confirmed += 1
+                outcome[m] = 'accepted'  # observed at the target
+        if confirmed == len(live):
+            return None
+        message = f'Volume changed on {confirmed} of {len(live)} speakers'
+        if skipped:
+            message += f' \u2013 regrouped, {skipped} not sent'
+        elif 'unknown' in outcome.values():
+            message += ' \u2013 check Speakers'
+        raise vol.Unknown(message)
+
+    def _still_grouped(self, instance, eid, want, deadline):
+        """Fresh read: does ``eid`` still lead exactly ``want``? False on any doubt."""
+        try:
+            states = ha.get_all_states(instance=instance, deadline=deadline) or []
+        except Exception:  # noqa: BLE001
+            log.info('volume step: %s re-check failed', instance, exc_info=True)
+            return False
+        players = {s.get('entity_id'): s for s in states
+                   if str(s.get('entity_id', '')).startswith('media_player.')}
+        st = players.get(eid)
+        if st is None:
+            return False
+        return {m for m in self._members(instance, eid, st) if m in players} == want
 
     def set_room_mute(self, room, muted):
         instance, eid, st = self._state(room)
@@ -439,4 +559,5 @@ class HomeAssistantBackend(Backend):
 def clear_caches():
     with _lock:
         _states.clear()
+        _failed.clear()
         _art.clear()

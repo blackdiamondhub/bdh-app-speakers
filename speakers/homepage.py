@@ -1,4 +1,4 @@
-"""Homepage tile: the speaker groups playing now, with play/pause and skip.
+"""Homepage tile: the speaker groups playing now, with play/pause, skip and volume.
 
 Sonos has no real "stopped": idle speakers sit paused for months. So the tile
 lists groups that are playing, plus groups that stopped playing within the
@@ -12,10 +12,11 @@ import logging
 import re
 import time
 
-from bdh_sdk import ON, Action, Status, StatusRow
+from bdh_sdk import ON, Action, Status, StatusRow, Stepper
 from django.core.cache import cache
 
-from . import service
+from . import quiet, service
+from . import volume as vol
 from .backends import SpeakerError
 from .backends.base import REGROUPED
 from .conf import setting
@@ -36,6 +37,8 @@ PLAY = Action('play', 'fa-solid fa-play', 'Play', primary=True)
 NEXT = Action('next', 'fa-solid fa-forward-step', 'Next')
 PAUSE_ALL = Action('pause_all', 'fa-solid fa-pause', 'Pause everything', primary=True)
 RESUME = Action('resume', 'fa-solid fa-play', 'Resume', primary=True)
+VOL_DOWN, VOL_UP = 'vol_down', 'vol_up'
+VOLUME_ICON = 'fa-solid fa-volume-low'
 
 
 def _grace():
@@ -143,12 +146,57 @@ def _current_group(gid):
     return group
 
 
-def _row(group, labels, playing):
+def volume_level(group, rooms):
+    """The level the tile's − / + step from, or None when the group can't take a step.
+
+    The group is playing (as the speakers report it), every room in it is
+    online and can have its volume set, and its level was read just now (not
+    a fallback). Each tap reads the speakers again (speakers.volume).
+    """
+    if group.get('can_step') is False:
+        return None  # a hidden room is in the group (service._drop_members)
+    if group.get('state') not in PLAYING or not group.get('volume_fresh'):
+        return None
+    level = group.get('volume')
+    if isinstance(level, bool) or not isinstance(level, int) or not 0 <= level <= 100:
+        return None
+    for uid in group['members']:
+        r = rooms.get(uid)
+        if r is None or not r.get('online', True) or r.get('can_volume', True) is False:
+            return None
+    return level
+
+
+def _cap(group, rooms):
+    """The quiet-hours limit shown for a Sonos group (each tap checks it again)."""
+    if group.get('backend', 'sonos') != 'sonos':
+        return None
+    return quiet.cap_for([rooms[u].get('name', '') for u in group['members']])
+
+
+def _stepper(group, rooms):
+    level = volume_level(group, rooms)
+    if level is None:
+        return None
+    cap = _cap(group, rooms)
+    waiting = vol.fenced(group['members'])
+    top = 100 if cap is None else min(100, cap)
+    # At any limit + is off, so the number says why: never a bare number by a disabled +.
+    text = f'Max {level}%' if level >= top else f'{level}%'
+    return Stepper(
+        down=Action(VOL_DOWN, 'fa-solid fa-minus', 'Volume down', disabled=waiting or level <= 0),
+        up=Action(VOL_UP, 'fa-solid fa-plus', 'Volume up', disabled=waiting or level >= top),
+        text=text, icon=VOLUME_ICON,
+    )
+
+
+def _row(group, labels, playing, rooms=None):
     title = ' + '.join(labels.get(u, u) for u in group['members'])
     detail = ' – '.join(x for x in (group.get('title'), group.get('artist')) if x)
     return StatusRow(
         id=row_id(group['id'], group['members']), title=title, detail=detail, image=group.get('art') or '',
         dimmed=not playing, actions=(PAUSE if playing else PLAY, NEXT),
+        stepper=_stepper(group, rooms or {}) if playing else None,
     )
 
 
@@ -161,19 +209,22 @@ def status():
     now = time.time()
     state = _track(snap, now)
     labels = {r['uid']: r['label'] for r in snap.get('rooms', ())}
-    rows, playing = [], 0
+    rooms = {r['uid']: r for r in snap.get('rooms', ())}
+    rows, playing, fresh = [], 0, bool(snap.get('fresh', True))
     for g in _music(snap):
         on = g['id'] in state['playing']
         if on or g['id'] in state['paused']:
-            rows.append(_row(g, labels, on))
+            rows.append(_row(g, labels, on, rooms))
             playing += on
+            fresh = fresh and bool(g.get('volume_fresh', True))
     if not rows:
         return None
+    # fresh=False: a level on the tile is a fallback, not what the speakers said now.
     if playing:
         return Status(f'{playing} playing', level=ON, rows=tuple(rows),
-                      actions=(PAUSE_ALL,), refresh=REFRESH)
+                      actions=(PAUSE_ALL,), refresh=REFRESH, fresh=fresh)
     return Status('Paused', rows=tuple(rows),
-                  actions=(RESUME,) if state['resume'] else (), refresh=REFRESH)
+                  actions=(RESUME,) if state['resume'] else (), refresh=REFRESH, fresh=fresh)
 
 
 def _expect(state, gid, op, now):
@@ -212,13 +263,22 @@ def resumed(gids):
 
 def run_action(rid, action_id):
     now = time.time()
+    deadline = time.monotonic() + vol.BUDGET  # the tile budget covers the lookups too
     if rid:
-        if action_id not in ('play', 'pause', 'next'):
+        if action_id not in ('play', 'pause', 'next', VOL_DOWN, VOL_UP):
             raise SpeakerError('Unknown action')
         gid, digest = parse_row(rid)
         members = _current_group(gid)['members']
         if members_digest(members) != digest:
             raise SpeakerError(REGROUPED)
+        if action_id in (VOL_DOWN, VOL_UP):
+            # Homepage only (the hub never offers stepper ids to the assistant or MCP).
+            # The live group, level and limit are read again for the step.
+            try:
+                return service.step_volume(
+                    gid, members, vol.UP if action_id == VOL_UP else vol.DOWN, deadline=deadline)
+            finally:
+                service.invalidate()
     state = _load()
     try:
         if rid:
