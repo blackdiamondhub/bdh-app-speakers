@@ -11,3 +11,7 @@ jobs:
     with:
       app_id: speakers
       test_module: speakers.tests
+      # Without sdk_ref the image job uses v0's builder, which builds every app on
+      # the stable runtime (SDK 0.64), and this beta needs >= 0.65.0b5. Drop once
+      # v0 is 0.65+ or app-ci picks the beta base for an empty sdk_ref.
+      sdk_ref: v0.66.0b2
