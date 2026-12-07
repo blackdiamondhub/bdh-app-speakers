@@ -1996,6 +1996,7 @@ class FakeBroker:
         self.states = states
         self.calls = []
         self.service, self.readback = {}, {}
+        self.after = {}  # eid -> callable run after its volume_set (e.g. a regroup)
         self.release = threading.Event()
         broker = self
 
@@ -2055,6 +2056,8 @@ class FakeBroker:
                 return [False, 'Request failed: Read timed out. (read timeout=10)']
             if how == 'ok':
                 self.entity(eid)['attributes']['volume_level'] = p['extra_data']['volume_level']
+            if eid in self.after:
+                self.after[eid]()
             return [True, None]
         raise AssertionError(op)
 
@@ -2146,6 +2149,19 @@ class HAVolumeTests(TestCase):
         with self.assertRaises(SpeakerError):
             self.tap()
         self.assertEqual(self.writes(), [])
+
+    def test_regroup_between_sends_stops_before_departed_room(self):
+        # Deck leaves the group right after Kitchen's write: no new send to Deck (or Den).
+        self.group(0.35, 0.35, 0.35)
+
+        def split():
+            for e in (KITCHEN, DEN):
+                self.broker.entity(e)['attributes']['group_members'] = [KITCHEN, DEN]
+            self.broker.entity(DECK)['attributes']['group_members'] = [DECK]
+        self.broker.after = {KITCHEN: split}
+        msg = self.tap()
+        self.assertEqual(self.writes(), [KITCHEN])
+        self.assertEqual(msg, 'Volume changed on 1 of 3 speakers \u2013 regrouped, 2 not sent')
 
     def test_changed_members_refused(self):
         self.group(0.35, 0.35, 0.35)
@@ -2403,6 +2419,12 @@ class TileBudgetTests(TestCase):
         self.cap.return_value = 27
         st = self.row(vsnap(30))['stepper']
         self.assertEqual((st['text'], st['up'].get('disabled'), st['down'].get('disabled')), ('Max 30%', True, None))
+
+    def test_full_volume_without_a_cap_says_max(self):
+        # A disabled + never sits next to a bare number (UX).
+        self.cap.return_value = None
+        st = self.row(vsnap(100))['stepper']
+        self.assertEqual((st['text'], st['up'].get('disabled')), ('Max 100%', True))
 
 
 class StrictQuietParseTests(TestCase):

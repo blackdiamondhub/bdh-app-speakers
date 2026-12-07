@@ -181,7 +181,8 @@ def _stepper(group, rooms):
     cap = _cap(group, rooms)
     waiting = vol.fenced(group['members'])
     top = 100 if cap is None else min(100, cap)
-    text = f'Max {level}%' if cap is not None and level >= cap else f'{level}%'
+    # At any limit + is off, so the number says why: never a bare number by a disabled +.
+    text = f'Max {level}%' if level >= top else f'{level}%'
     return Stepper(
         down=Action(VOL_DOWN, 'fa-solid fa-minus', 'Volume down', disabled=waiting or level <= 0),
         up=Action(VOL_UP, 'fa-solid fa-plus', 'Volume up', disabled=waiting or level >= top),

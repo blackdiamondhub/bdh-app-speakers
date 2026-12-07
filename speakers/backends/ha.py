@@ -382,10 +382,18 @@ class HomeAssistantBackend(Backend):
         target = vol.up_target(level) if direction == vol.UP else vol.down_target(level)
 
         outcome = {}
-        for m in live:
+        skipped = 0
+        for i, m in enumerate(live):
             if time.monotonic() >= deadline:
                 outcome[m] = 'refused'  # never sent
                 continue
+            if i and not self._still_grouped(instance, eid, want, deadline):
+                # Regrouped mid-step: never send to a room that may have left.
+                for rest in live[i:]:
+                    outcome[rest] = 'refused'
+                skipped = len(live) - i
+                log.info('volume step: %s regrouped after %d send(s); %d not sent', eid, i, skipped)
+                break
             try:
                 ok, err = ha.call_service('media_player', 'volume_set', m, {'volume_level': target / 100},
                                           instance=instance, deadline=deadline)
@@ -415,9 +423,25 @@ class HomeAssistantBackend(Backend):
         if confirmed == len(live):
             return None
         message = f'Volume changed on {confirmed} of {len(live)} speakers'
-        if 'unknown' in outcome.values():
+        if skipped:
+            message += f' \u2013 regrouped, {skipped} not sent'
+        elif 'unknown' in outcome.values():
             message += ' \u2013 check Speakers'
         raise vol.Unknown(message)
+
+    def _still_grouped(self, instance, eid, want, deadline):
+        """Fresh read: does ``eid`` still lead exactly ``want``? False on any doubt."""
+        try:
+            states = ha.get_all_states(instance=instance, deadline=deadline) or []
+        except Exception:  # noqa: BLE001
+            log.info('volume step: %s re-check failed', instance, exc_info=True)
+            return False
+        players = {s.get('entity_id'): s for s in states
+                   if str(s.get('entity_id', '')).startswith('media_player.')}
+        st = players.get(eid)
+        if st is None:
+            return False
+        return {m for m in self._members(instance, eid, st) if m in players} == want
 
     def set_room_mute(self, room, muted):
         instance, eid, st = self._state(room)
